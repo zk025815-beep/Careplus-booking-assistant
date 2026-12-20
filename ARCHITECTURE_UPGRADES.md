@@ -143,3 +143,59 @@ In real deployments, external APIs (OpenRouter, Google Calendar, Sheets, Gmail) 
 
 **Q3: How should you design HTTP status codes and payloads for a side-effecting AI booking endpoint like `POST /api/bookings/confirm`?**  
 > Match status codes to root causes so clients and monitors can react properly: `200 OK` when the critical action (Calendar event) succeeds—even on `partial_success` where Sheets or Gmail degrade, with the exact per-service status map in `execution_status`; `400 Bad Request` for recoverable domain conflicts like a race-condition slot conflict discovered during re-verification; `422 Unprocessable Entity` for schema validation failures; and `500 Internal Server Error` for unexpected/upstream Calendar failures. Also configure `CORSMiddleware` explicitly per environment (`allow_credentials=False` when origins are `["*"]`) rather than blindly allowing credentials with wildcard origins.
+
+---
+
+## Upgrade 2: Full Appointment Lifecycle (CRUD & State Sync)
+
+### What Changed
+- **`google_services.py`**
+  - Updated `create_calendar_event()` to return `(event_id, cal_link)` instead of only the HTML link.
+  - Updated `save_to_google_sheets()` to append an 8-column schema (`A:H`) storing the Google Calendar `event_id` in Column H (`A=Timestamp, B=Customer Name, C=Email, D=Service, E=Date, F=Time, G=Status, H=Event ID`), with `event_id: str = ""` as a backward-compatible default.
+  - Updated `book_appointment_pipeline()` to persist `event_id` in Google Sheets and return it in the pipeline result dict.
+  - Added `lookup_appointments_by_email(email)` to scan `A:H` in Google Sheets, match emails case-insensitively where `Status` is `Confirmed` or `Rescheduled`, and return each record with its exact 1-based `row_index`, `event_id`, `customer_name`, `email`, `service`, `date`, `time`, and `status`.
+  - Added `send_cancellation_email()` and `send_reschedule_email()` Gmail helpers using the same `MIMEText` + base64 URL-safe encoding pattern as `send_confirmation_email()`.
+  - Added `cancel_appointment_pipeline(email, event_id, row_index, ...)`: deletes the Google Calendar event via `event_id` (treating HTTP `410 Gone` as already deleted for idempotency), updates cell `G{row_index}` to `Cancelled`, sends a cancellation email via Gmail, and returns structured `execution_status`.
+  - Added `reschedule_appointment_pipeline(email, event_id, row_index, new_date, new_time, ...)`: re-verifies slot availability on Google Calendar before modifying anything, patches the event start/end time, updates `E{row_index}:G{row_index}` (`Date`, `Time`, `Status -> Rescheduled`), sends a reschedule email via Gmail, and returns structured `execution_status` and `calendar_link`.
+- **`agent.py`**
+  - Added 3 new LLM tools: `lookup_appointment` (read-only, executes immediately when the user provides their email), `prepare_cancellation` (stages `pending_action` with `action_type: "cancel"`), and `prepare_reschedule` (verifies new slot availability and stages `pending_action` with `action_type: "reschedule"`).
+  - Kept `prepare_booking_confirmation` working with both `pending_action` (`action_type: "book"`) and backward-compatible `pending_booking`.
+  - Added `_validate_cancellation_details()`, `_validate_reschedule_details()`, `_validate_email()`, and `_validate_row_index()` to block malformed inputs, missing legacy `event_id`s, header rows (`row_index < 2`), and no-op reschedules before staging.
+  - Updated `system_prompt` and increased the tool loop cap from 4 to 6 iterations so multi-step lookup -> availability -> stage flows complete cleanly.
+  - Added `execute_confirmed_cancellation()` and `execute_confirmed_reschedule()` alongside `execute_confirmed_booking()` for direct Streamlit Cloud mode.
+- **`schemas.py` & `api.py`**
+  - Added `pending_action` and `workspace_tools_used` to `ChatResponse` while retaining `pending_booking`.
+  - Added `BookingCancelRequest`, `BookingCancelResponse`, `BookingRescheduleRequest`, and `BookingRescheduleResponse` with Pydantic v2 validation (`event_id`, `email`, `row_index >= 2`, `YYYY-MM-DD`, `HH:MM`).
+  - Added `POST /api/bookings/cancel` and `POST /api/bookings/reschedule` endpoints returning `200` on `success`/`partial_success`, `400` on recoverable domain/client conflicts (`Slot Unavailable`, `Missing Event ID`, `Invalid`), `422` on schema errors, and `500` on upstream errors.
+- **`app.py`**
+  - Extended the dark HITL confirmation card with subtle accent variants (`.confirm-card` cyan for booking, `.cancel-card` rose for cancellation, `.reschedule-card` amber for reschedule) while keeping the `#090D16` / `#111827` theme intact and escaping all values via `html.escape()`.
+  - Added `st.session_state.pending_action` and generalized the dual-mode backend dispatcher into `_execute_pending_action_backend()`, ensuring FastAPI mode (`API_BASE_URL` set) and direct Cloud mode behave identically for **Confirm Booking**, **Confirm Cancellation**, and **Confirm Reschedule** (with **Cancel / Edit** or **Cancel / Abort** buttons).
+
+### How Calendar, Sheets, and Gmail Stay in Sync (`event_id` & `row_index`)
+1. **Cross-System Foreign Key (`event_id`):** When `create_calendar_event()` inserts a booking into Google Calendar, Google returns a globally unique `event_id`. Storing that `event_id` in Google Sheets Column `H` creates a deterministic link between the ledger row and the Calendar event—avoiding fragile fuzzy matching by date/time/title.
+2. **Direct Row Addressing (`row_index`):** `lookup_appointments_by_email()` enumerates Google Sheets rows with `start=1` (matching Sheets' 1-based A1 notation). When cancelling or rescheduling, the pipeline performs targeted O(1) range writes: `G{row_index}` (`Cancelled`) or `E{row_index}:G{row_index}` (`[new_date, new_time, "Rescheduled"]`), preserving the original timestamp, customer name, email, service, and `event_id`.
+3. **Source-of-Truth Execution Ordering:** Google Calendar is mutated **first**. If Calendar deletion or patching fails, the pipeline aborts immediately so Sheets and Gmail stay `Not Run` rather than drifting out of sync. Once Calendar succeeds, Sheets and Gmail execute in independent `try/except` blocks—returning `partial_success` with the exact per-service `execution_status` map if either follow-up fails. For deletes, an HTTP `410 Gone` response (already deleted externally) is treated as `Success (Already Deleted)` so Sheets and Gmail can still reconcile cleanly.
+
+### Why Re-Checking Slot Availability Prevents Race Conditions
+In a Human-in-the-Loop workflow, there is an inherent time gap (**Time-of-Check to Time-of-Use / TOCTOU**) between when the AI shows an available slot on the confirmation card and when the user actually clicks **Confirm Reschedule**.
+- **Phase 1 — Early UX Check (`prepare_reschedule`):** Immediately verifies the requested new slot via `get_available_slots(new_date)` before rendering the confirmation card, preventing the user from reviewing an already-booked time.
+- **Phase 2 — Just-in-Time Guard (`reschedule_appointment_pipeline`):** Re-queries Google Calendar `freebusy` right before calling `events().patch()`. If another patient booked that slot during the review window, the pipeline aborts with `Failed (Slot Unavailable)` and leaves the user's original appointment untouched on both Calendar and Sheets.
+
+### Server-Side ID Resolution to Prevent LLM Hallucination
+- **Bug Fixed:** In multi-turn conversations, the LLM could hallucinate fake `event_id` and `row_index` values when calling `prepare_cancellation` or `prepare_reschedule` instead of copying the exact identifiers returned by `lookup_appointment`.
+- **Fix Applied (`agent.py`):**
+  - Removed `event_id` and `row_index` from the `prepare_cancellation` and `prepare_reschedule` LLM tool parameter schemas and `required` lists (and updated `system_prompt` rule 4 accordingly).
+  - Added `_normalize_date_str()`, `_normalize_time_str()`, and `_resolve_appointment_from_sheets()` to call `lookup_appointments_by_email(email)` inside both handlers, matching appointments by normalized date (`YYYY-MM-DD`) and 24-hour time (`HH:MM`, handling formats like `10:00` vs `10:00 AM` or `14:00` vs `2:00 PM`).
+  - Populated `pending_action` with the verified `event_id`, `row_index`, `service`, and `customer_name` retrieved directly from Google Sheets.
+- **Why It Matters:** Opaque backend foreign keys (`event_id`, `row_index`) should never be trusted from LLM tool arguments. Resolving them server-side eliminates ID hallucination and guarantees mutations target the exact Google Sheets row and Calendar event.
+
+### Interview Q&A (Lifecycle CRUD, Sync & Concurrency)
+
+**Q1: Google Calendar, Google Sheets, and Gmail don't share ACID transactions. How do you keep them synchronized and handle partial failures?**  
+> By designating Google Calendar as the **source of truth** and linking records with two explicit identifiers: the Calendar `event_id` (stored in Sheets Column H) and the 1-based Sheets `row_index`. Every mutation modifies Calendar first; if it fails, downstream writes are aborted so no ghost state is recorded. Once Calendar succeeds, Sheets (`G{row_index}` or `E{row_index}:G{row_index}`) and Gmail run inside independent `try/except` blocks, surfacing exact per-service status via `execution_status` and `partial_success` rather than hiding failures. Handling HTTP `410 Gone` during Calendar deletion makes retries idempotent when an event was already removed manually.
+
+**Q2: What race condition exists in HITL appointment rescheduling, and how does your implementation mitigate it?**  
+> It's a classic **Time-of-Check to Time-of-Use (TOCTOU)** race condition: a slot can be free when `prepare_reschedule` stages the confirmation card, yet get claimed by another user before the confirmation button is clicked. Performing a two-phase check—once in `prepare_reschedule` for fast user feedback, and again inside `reschedule_appointment_pipeline` right before `events().patch()`—ensures we never silently overwrite or double-book a slot. If the slot is gone on confirmation, the API returns HTTP `400` with `Failed (Slot Unavailable)` and the original booking stays intact. *(At higher scale, this would be paired with a relational DB row lock or Redis distributed lease on `(clinic_id, slot_start)` for strict atomicity.)*
+
+**Q3: Why do `lookup_appointment`, `prepare_cancellation`, and `prepare_reschedule` have different HITL boundaries?**  
+> Safety guardrails should match **blast radius**. `lookup_appointment` is a read-only operation, so executing it immediately upon receiving an email gives frictionless UX. Cancelling or rescheduling mutates external calendar state, updates the clinic ledger, and sends real emails to patients—so the destructive/mutating pipelines (`cancel_appointment_pipeline` and `reschedule_appointment_pipeline`) are **never** exposed in the LLM's `TOOLS` schema. The agent can only call staging tools (`prepare_cancellation` / `prepare_reschedule`) using validated `event_id` and `row_index` values copied from `lookup_appointment`, guaranteeing explicit human approval before any side effect fires.

@@ -143,6 +143,16 @@ html, body, .stApp {
     box-shadow: 0 4px 20px rgba(56, 189, 248, 0.1);
 }
 
+.confirm-card.cancel-card {
+    border-color: #F43F5E;
+    box-shadow: 0 4px 20px rgba(244, 63, 94, 0.12);
+}
+
+.confirm-card.reschedule-card {
+    border-color: #F59E0B;
+    box-shadow: 0 4px 20px rgba(245, 158, 11, 0.12);
+}
+
 .confirm-card-title {
     color: #38BDF8;
     font-size: 0.92rem;
@@ -150,6 +160,14 @@ html, body, .stApp {
     text-transform: uppercase;
     letter-spacing: 0.04em;
     margin: 0 0 0.85rem 0;
+}
+
+.confirm-card.cancel-card .confirm-card-title {
+    color: #FB7185;
+}
+
+.confirm-card.reschedule-card .confirm-card-title {
+    color: #FBBF24;
 }
 
 .confirm-grid {
@@ -256,6 +274,7 @@ with st.sidebar:
     st.markdown("---")
     if st.button("🗑️ Clear Conversation", use_container_width=True):
         st.session_state.messages = []
+        st.session_state.pending_action = None
         st.session_state.pending_booking = None
         st.rerun()
 
@@ -265,7 +284,7 @@ st.markdown(
     <div class="hero-box">
         <div class="hero-badge">● Live AI Receptionist</div>
         <h1 class="hero-title">🩺 CarePlus Clinic</h1>
-        <p class="hero-subtitle">Ask about services, fees, & timings, or book an appointment synced with Google Calendar</p>
+        <p class="hero-subtitle">Ask about services &amp; fees, or book, reschedule, and cancel appointments synced with Google Calendar</p>
     </div>
     """,
     unsafe_allow_html=True
@@ -274,6 +293,8 @@ st.markdown(
 # Initialize Session State
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "pending_action" not in st.session_state:
+    st.session_state.pending_action = None
 if "pending_booking" not in st.session_state:
     st.session_state.pending_booking = None
 
@@ -364,25 +385,38 @@ def _call_chat_backend(prompt: str, messages: list[dict]) -> dict:
         tools_used = data.get("tools_used") or []
         retrieved_chunks = data.get("retrieved_chunks") or []
         pending_booking = data.get("pending_booking")
+        pending_action = data.get("pending_action") or pending_booking
         execution_status = dict(data.get("execution_status") or {})
 
         rag_used = bool(retrieved_chunks) or ("ChromaDB RAG" in tools_used)
-        workspace_tools_used = (
-            ["Google Calendar (Availability)"]
-            if "get_available_slots" in tools_used
-            else []
-        )
+        workspace_tools_used = list(data.get("workspace_tools_used") or [])
+        if not workspace_tools_used:
+            if "get_available_slots" in tools_used or "prepare_reschedule" in tools_used:
+                workspace_tools_used.append("Google Calendar (Availability)")
+            if "lookup_appointment" in tools_used:
+                workspace_tools_used.append("Google Sheets (Lookup)")
 
         if not execution_status:
             if rag_used:
                 execution_status["ChromaDB RAG"] = "Success"
-            if workspace_tools_used:
+            if "Google Calendar (Availability)" in workspace_tools_used:
                 execution_status["Calendar (Availability)"] = "Success"
-            if pending_booking:
-                execution_status["Booking Confirmation"] = "Awaiting User Confirmation"
+            if "Google Sheets (Lookup)" in workspace_tools_used:
+                execution_status["Sheets (Lookup)"] = "Success"
+            if pending_action:
+                action_type = pending_action.get("action_type", "book")
+                label_map = {
+                    "book": "Booking Confirmation",
+                    "cancel": "Cancellation Confirmation",
+                    "reschedule": "Reschedule Confirmation",
+                }
+                execution_status[label_map.get(action_type, "Action Confirmation")] = (
+                    "Awaiting User Confirmation"
+                )
 
         return {
             "reply": data.get("reply", ""),
+            "pending_action": pending_action,
             "pending_booking": pending_booking,
             "metadata": {
                 "rag_used": rag_used,
@@ -402,19 +436,54 @@ def _call_chat_backend(prompt: str, messages: list[dict]) -> dict:
     return chat_with_assistant(prompt, history)
 
 
-def _confirm_booking_backend(booking: dict) -> dict:
-    """Routes booking confirmation to FastAPI when API_BASE_URL is set, else direct pipeline."""
+def _execute_pending_action_backend(action: dict) -> dict:
+    """Routes booking, cancellation, and reschedule confirmations across FastAPI or direct mode."""
+    action_type = action.get("action_type", "book")
     api_base_url = _get_api_base_url()
+
     if api_base_url:
-        payload = {
-            "name": booking["customer_name"],
-            "email": booking["email"],
-            "service": booking["service"],
-            "date": booking["date_str"],
-            "time": booking["time_str"],
-        }
+        if action_type == "cancel":
+            endpoint = "/api/bookings/cancel"
+            tool_label = "cancel_appointment_pipeline"
+            payload = {
+                "email": action["email"],
+                "event_id": action["event_id"],
+                "row_index": int(action["row_index"]),
+                "customer_name": action.get("customer_name", ""),
+                "service": action.get("service", ""),
+                "date": action.get("date_str", ""),
+                "time": action.get("time_str", ""),
+            }
+            fallback_err = "We couldn't cancel your appointment right now. Please try again shortly."
+        elif action_type == "reschedule":
+            endpoint = "/api/bookings/reschedule"
+            tool_label = "reschedule_appointment_pipeline"
+            payload = {
+                "email": action["email"],
+                "event_id": action["event_id"],
+                "row_index": int(action["row_index"]),
+                "new_date": action["new_date"],
+                "new_time": action["new_time"],
+                "customer_name": action.get("customer_name", ""),
+                "service": action.get("service", ""),
+                "old_date": action.get("old_date", ""),
+                "old_time": action.get("old_time", ""),
+            }
+            fallback_err = "We couldn't reschedule your appointment right now. Please try again shortly."
+        else:
+            endpoint = "/api/bookings/confirm"
+            tool_label = "book_appointment_pipeline"
+            payload = {
+                "name": action["customer_name"],
+                "email": action["email"],
+                "service": action["service"],
+                "date": action["date_str"],
+                "time": action["time_str"],
+            }
+            fallback_err = "We couldn't complete your booking right now. Please try again shortly."
+
         resp = requests.post(
-            f"{api_base_url}/api/bookings/confirm",
+            f"{api_base_url}{endpoint}",
             json=payload,
             timeout=60,
         )
@@ -426,51 +495,104 @@ def _confirm_booking_backend(booking: dict) -> dict:
         execution_status = data.get("execution_status") or {}
         if resp.ok and data.get("success"):
             cal_link = data.get("calendar_link")
-            lines = [
-                f"✅ **{data.get('message')}**",
-                "",
-                f"- **Patient:** {booking['customer_name']}",
-                f"- **Email:** {booking['email']}",
-                f"- **Service:** {booking['service']}",
-                f"- **Date & Time:** {booking['date_str']} at {booking['time_str']}",
-            ]
-            if cal_link:
-                lines.append(f"- **Google Calendar Event:** [View Appointment]({cal_link})")
-            if any(str(status) != "Success" for status in execution_status.values()):
-                lines.append("")
+            has_partial = any(
+                "success" not in str(status).lower() for status in execution_status.values()
+            )
+            if action_type == "cancel":
+                lines = [
+                    f"✅ **{data.get('message')}**",
+                    "",
+                    f"- **Email:** {action['email']}",
+                ]
+                if action.get("service"):
+                    lines.append(f"- **Service:** {action['service']}")
+                if action.get("date_str") or action.get("time_str"):
+                    lines.append(
+                        f"- **Cancelled Slot:** {action.get('date_str', '')} at {action.get('time_str', '')}"
+                    )
+                if has_partial:
+                    lines.append("")
+                    lines.append(
+                        "_Your Google Calendar event was removed. You can inspect step-by-step API status below._"
+                    )
+            elif action_type == "reschedule":
+                lines = [
+                    f"✅ **{data.get('message')}**",
+                    "",
+                    f"- **Email:** {action['email']}",
+                ]
+                if action.get("service"):
+                    lines.append(f"- **Service:** {action['service']}")
+                if action.get("old_date") or action.get("old_time"):
+                    lines.append(
+                        f"- **Previous Slot:** {action.get('old_date', '')} at {action.get('old_time', '')}"
+                    )
                 lines.append(
-                    "_Your slot is reserved on Google Calendar. You can inspect step-by-step API status below._"
+                    f"- **New Date & Time:** {action['new_date']} at {action['new_time']}"
                 )
+                if cal_link:
+                    lines.append(
+                        f"- **Google Calendar Event:** [View Updated Appointment]({cal_link})"
+                    )
+                if has_partial:
+                    lines.append("")
+                    lines.append(
+                        "_Your slot is updated on Google Calendar. You can inspect step-by-step API status below._"
+                    )
+            else:
+                lines = [
+                    f"✅ **{data.get('message')}**",
+                    "",
+                    f"- **Patient:** {action['customer_name']}",
+                    f"- **Email:** {action['email']}",
+                    f"- **Service:** {action['service']}",
+                    f"- **Date & Time:** {action['date_str']} at {action['time_str']}",
+                ]
+                if cal_link:
+                    lines.append(
+                        f"- **Google Calendar Event:** [View Appointment]({cal_link})"
+                    )
+                if has_partial:
+                    lines.append("")
+                    lines.append(
+                        "_Your slot is reserved on Google Calendar. You can inspect step-by-step API status below._"
+                    )
             reply = "\n".join(lines)
         else:
-            err_msg = (
-                data.get("message")
-                or data.get("detail")
-                or "We couldn't complete your booking right now. Please try again shortly."
-            )
+            err_msg = data.get("message") or data.get("detail") or fallback_err
             if not execution_status:
                 execution_status = {"Backend API": f"Failed (HTTP {resp.status_code})"}
             reply = f"⚠️ {err_msg}"
 
         return {
             "reply": reply,
+            "pending_action": None,
             "pending_booking": None,
             "metadata": {
                 "rag_used": False,
                 "workspace_tools_used": ["Google Calendar", "Google Sheets", "Gmail"],
-                "tools_used": ["book_appointment_pipeline"],
+                "tools_used": [tool_label],
                 "retrieved_chunks": [],
                 "execution_status": execution_status,
             },
         }
 
-    from agent import execute_confirmed_booking
+    from agent import (
+        execute_confirmed_booking,
+        execute_confirmed_cancellation,
+        execute_confirmed_reschedule,
+    )
 
-    return execute_confirmed_booking(booking)
+    if action_type == "cancel":
+        return execute_confirmed_cancellation(action)
+    if action_type == "reschedule":
+        return execute_confirmed_reschedule(action)
+    return execute_confirmed_booking(action)
 
 
 def process_query(prompt: str):
     """Formats chat history, fetches structured response via API or direct agent, and updates state."""
+    st.session_state.pending_action = None
     st.session_state.pending_booking = None
     prior_messages = list(st.session_state.messages)
 
@@ -482,6 +604,7 @@ def process_query(prompt: str):
         logger.error("Unhandled UI error during chat processing: %s", e, exc_info=True)
         result = {
             "reply": "Sorry, something went wrong while processing your request. Please try again.",
+            "pending_action": None,
             "pending_booking": None,
             "metadata": {
                 "rag_used": False,
@@ -497,6 +620,8 @@ def process_query(prompt: str):
         "content": result["reply"],
         "metadata": result.get("metadata", {}),
     })
+    staged = result.get("pending_action") or result.get("pending_booking")
+    st.session_state.pending_action = staged
     st.session_state.pending_booking = result.get("pending_booking")
 
 
@@ -508,30 +633,83 @@ for msg in st.session_state.messages:
         if msg["role"] == "assistant":
             render_reasoning_expander(msg.get("metadata", {}))
 
-# Render Human-in-the-Loop Confirmation Card when a booking is staged
-if st.session_state.pending_booking:
-    booking = st.session_state.pending_booking
-    name_esc = html.escape(str(booking.get("customer_name", "")))
-    email_esc = html.escape(str(booking.get("email", "")))
-    service_esc = html.escape(str(booking.get("service", "")))
-    date_esc = html.escape(str(booking.get("date_str", "")))
-    time_esc = html.escape(str(booking.get("time_str", "")))
+# Render Human-in-the-Loop Confirmation Card for book, cancel, or reschedule actions
+active_pending = st.session_state.pending_action or st.session_state.pending_booking
+if active_pending:
+    action_type = active_pending.get("action_type", "book")
+    email_esc = html.escape(str(active_pending.get("email", "")))
+    service_esc = html.escape(str(active_pending.get("service", "")))
+
+    if action_type == "cancel":
+        card_class = "confirm-card cancel-card"
+        card_title = "Review &amp; Confirm Cancellation"
+        confirm_label = "Confirm Cancellation"
+        abort_label = "Cancel / Abort"
+        spinner_text = "Cancelling your appointment..."
+        tool_name = "cancel_appointment_pipeline"
+        abort_reply = "Cancellation aborted. Your appointment remains active."
+        abort_status = {"Cancellation Confirmation": "Aborted by User"}
+        rows = []
+        if active_pending.get("customer_name"):
+            rows.append(("Patient", html.escape(str(active_pending.get("customer_name", "")))))
+        rows.extend([
+            ("Email", email_esc),
+            ("Service", service_esc),
+            ("Date", html.escape(str(active_pending.get("date_str", "")))),
+            ("Time", html.escape(str(active_pending.get("time_str", "")))),
+        ])
+    elif action_type == "reschedule":
+        card_class = "confirm-card reschedule-card"
+        card_title = "Review &amp; Confirm Reschedule"
+        confirm_label = "Confirm Reschedule"
+        abort_label = "Cancel / Abort"
+        spinner_text = "Rescheduling your appointment..."
+        tool_name = "reschedule_appointment_pipeline"
+        abort_reply = "Reschedule aborted. Your appointment remains at its current date and time."
+        abort_status = {"Reschedule Confirmation": "Aborted by User"}
+        old_slot = html.escape(
+            f"{active_pending.get('old_date', '')} at {active_pending.get('old_time', '')}".strip()
+        )
+        new_slot = html.escape(
+            f"{active_pending.get('new_date', '')} at {active_pending.get('new_time', '')}".strip()
+        )
+        rows = []
+        if active_pending.get("customer_name"):
+            rows.append(("Patient", html.escape(str(active_pending.get("customer_name", "")))))
+        rows.extend([
+            ("Email", email_esc),
+            ("Service", service_esc),
+            ("Current Slot", old_slot),
+            ("New Slot", new_slot),
+        ])
+    else:
+        card_class = "confirm-card"
+        card_title = "Review &amp; Confirm Appointment"
+        confirm_label = "Confirm Booking"
+        abort_label = "Cancel / Edit"
+        spinner_text = "Finalizing your appointment..."
+        tool_name = "book_appointment_pipeline"
+        abort_reply = "Booking cancelled. Let me know which details you'd like to update (name, email, service, date, or time)."
+        abort_status = {"Booking Confirmation": "Cancelled by User"}
+        rows = [
+            ("Patient", html.escape(str(active_pending.get("customer_name", "")))),
+            ("Email", email_esc),
+            ("Service", service_esc),
+            ("Date", html.escape(str(active_pending.get("date_str", "")))),
+            ("Time", html.escape(str(active_pending.get("time_str", "")))),
+        ]
+
+    grid_html = "\n".join(
+        f'<div class="confirm-label">{label}</div><div class="confirm-value">{val}</div>'
+        for label, val in rows
+    )
 
     st.markdown(
         f"""
-        <div class="confirm-card">
-            <div class="confirm-card-title">Review &amp; Confirm Appointment</div>
+        <div class="{card_class}">
+            <div class="confirm-card-title">{card_title}</div>
             <div class="confirm-grid">
-                <div class="confirm-label">Patient</div>
-                <div class="confirm-value">{name_esc}</div>
-                <div class="confirm-label">Email</div>
-                <div class="confirm-value">{email_esc}</div>
-                <div class="confirm-label">Service</div>
-                <div class="confirm-value">{service_esc}</div>
-                <div class="confirm-label">Date</div>
-                <div class="confirm-value">{date_esc}</div>
-                <div class="confirm-label">Time</div>
-                <div class="confirm-value">{time_esc}</div>
+                {grid_html}
             </div>
         </div>
         """,
@@ -539,19 +717,25 @@ if st.session_state.pending_booking:
     )
 
     col_confirm, col_cancel = st.columns(2)
-    if col_confirm.button("Confirm Booking", type="primary", use_container_width=True, key="confirm_booking_btn"):
-        with st.spinner("Finalizing your appointment..."):
+    if col_confirm.button(
+        confirm_label,
+        type="primary",
+        use_container_width=True,
+        key=f"confirm_{action_type}_btn",
+    ):
+        with st.spinner(spinner_text):
             try:
-                booking_result = _confirm_booking_backend(booking)
+                action_result = _execute_pending_action_backend(active_pending)
             except Exception as e:
-                logger.error("Unhandled UI error during booking confirmation: %s", e, exc_info=True)
-                booking_result = {
-                    "reply": "We couldn't complete your booking right now. Please try again shortly.",
+                logger.error("Unhandled UI error during %s confirmation: %s", action_type, e, exc_info=True)
+                action_result = {
+                    "reply": "We couldn't complete this action right now. Please try again shortly.",
+                    "pending_action": None,
                     "pending_booking": None,
                     "metadata": {
                         "rag_used": False,
                         "workspace_tools_used": ["Google Calendar", "Google Sheets", "Gmail"],
-                        "tools_used": ["book_appointment_pipeline"],
+                        "tools_used": [tool_name],
                         "retrieved_chunks": [],
                         "execution_status": {
                             "Calendar": "Failed",
@@ -561,25 +745,31 @@ if st.session_state.pending_booking:
                     },
                 }
 
+        st.session_state.pending_action = None
         st.session_state.pending_booking = None
         st.session_state.messages.append({
             "role": "assistant",
-            "content": booking_result["reply"],
-            "metadata": booking_result.get("metadata", {}),
+            "content": action_result["reply"],
+            "metadata": action_result.get("metadata", {}),
         })
         st.rerun()
 
-    if col_cancel.button("Cancel / Edit", use_container_width=True, key="cancel_booking_btn"):
+    if col_cancel.button(
+        abort_label,
+        use_container_width=True,
+        key=f"abort_{action_type}_btn",
+    ):
+        st.session_state.pending_action = None
         st.session_state.pending_booking = None
         st.session_state.messages.append({
             "role": "assistant",
-            "content": "Booking cancelled. Let me know which details you'd like to update (name, email, service, date, or time).",
+            "content": abort_reply,
             "metadata": {
                 "rag_used": False,
                 "workspace_tools_used": [],
                 "tools_used": [],
                 "retrieved_chunks": [],
-                "execution_status": {"Booking Confirmation": "Cancelled by User"},
+                "execution_status": abort_status,
             },
         })
         st.rerun()

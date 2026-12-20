@@ -9,11 +9,20 @@ from fastapi.responses import JSONResponse
 import google_services
 from agent import chat_with_assistant
 from config import OPENROUTER_API_KEY, OPENROUTER_MODEL, TOKEN_FILE
-from google_services import book_appointment_pipeline, get_available_slots
+from google_services import (
+    book_appointment_pipeline,
+    cancel_appointment_pipeline,
+    get_available_slots,
+    reschedule_appointment_pipeline,
+)
 from rag_engine import collection
 from schemas import (
+    BookingCancelRequest,
+    BookingCancelResponse,
     BookingConfirmRequest,
     BookingConfirmResponse,
+    BookingRescheduleRequest,
+    BookingRescheduleResponse,
     ChatRequest,
     ChatResponse,
     HealthResponse,
@@ -119,7 +128,9 @@ def chat_endpoint(payload: ChatRequest) -> ChatResponse:
         return ChatResponse(
             reply=result.get("reply", ""),
             tools_used=metadata.get("tools_used", []),
+            workspace_tools_used=metadata.get("workspace_tools_used", []),
             retrieved_chunks=metadata.get("retrieved_chunks", []),
+            pending_action=result.get("pending_action"),
             pending_booking=result.get("pending_booking"),
             execution_status=metadata.get("execution_status", {}),
         )
@@ -240,6 +251,160 @@ def confirm_booking_endpoint(payload: BookingConfirmRequest):
         "Booking failed (500) for %s %s: %s",
         payload.date,
         payload.time,
+        response_body.message,
+    )
+    return JSONResponse(status_code=500, content=response_body.model_dump())
+
+
+@app.post(
+    "/api/bookings/cancel",
+    response_model=BookingCancelResponse,
+    tags=["Appointments"],
+)
+def cancel_booking_endpoint(payload: BookingCancelRequest):
+    """Executes the Google Workspace cancellation pipeline after explicit user confirmation."""
+    logger.info(
+        "POST /api/bookings/cancel | email=%s | event_id=%s | row_index=%d",
+        payload.email,
+        payload.event_id,
+        payload.row_index,
+    )
+    try:
+        result = cancel_appointment_pipeline(
+            email=payload.email,
+            event_id=payload.event_id,
+            row_index=payload.row_index,
+            customer_name=payload.customer_name,
+            service=payload.service,
+            date_str=payload.date,
+            time_str=payload.time,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unhandled error in POST /api/bookings/cancel: %s", exc, exc_info=True
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unexpected error while cancelling appointment.",
+        ) from exc
+
+    status = result.get("status")
+    execution_status = result.get("execution_status", {})
+    message = result.get("message", "")
+
+    if status in ("success", "partial_success"):
+        return BookingCancelResponse(
+            success=True,
+            message=message,
+            execution_status=execution_status,
+        )
+
+    calendar_status = str(execution_status.get("Calendar", ""))
+    is_client_error = (
+        "Missing Event ID" in calendar_status
+        or "Invalid" in calendar_status
+        or "Invalid" in message
+    )
+    response_body = BookingCancelResponse(
+        success=False,
+        message=message or "Unable to cancel your appointment right now.",
+        execution_status=execution_status,
+    )
+
+    if is_client_error:
+        logger.warning(
+            "Cancellation rejected (400) for event_id=%s: %s",
+            payload.event_id,
+            response_body.message,
+        )
+        return JSONResponse(status_code=400, content=response_body.model_dump())
+
+    logger.error(
+        "Cancellation failed (500) for event_id=%s: %s",
+        payload.event_id,
+        response_body.message,
+    )
+    return JSONResponse(status_code=500, content=response_body.model_dump())
+
+
+@app.post(
+    "/api/bookings/reschedule",
+    response_model=BookingRescheduleResponse,
+    tags=["Appointments"],
+)
+def reschedule_booking_endpoint(payload: BookingRescheduleRequest):
+    """Executes the Google Workspace reschedule pipeline after explicit user confirmation."""
+    logger.info(
+        "POST /api/bookings/reschedule | email=%s | event_id=%s | row_index=%d | new=%s %s",
+        payload.email,
+        payload.event_id,
+        payload.row_index,
+        payload.new_date,
+        payload.new_time,
+    )
+    try:
+        result = reschedule_appointment_pipeline(
+            email=payload.email,
+            event_id=payload.event_id,
+            row_index=payload.row_index,
+            new_date=payload.new_date,
+            new_time=payload.new_time,
+            customer_name=payload.customer_name,
+            service=payload.service,
+            old_date=payload.old_date,
+            old_time=payload.old_time,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unhandled error in POST /api/bookings/reschedule: %s", exc, exc_info=True
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unexpected error while rescheduling appointment.",
+        ) from exc
+
+    status = result.get("status")
+    execution_status = result.get("execution_status", {})
+    message = result.get("message", "")
+    cal_link = result.get("calendar_link")
+
+    if status in ("success", "partial_success"):
+        return BookingRescheduleResponse(
+            success=True,
+            message=message,
+            execution_status=execution_status,
+            calendar_link=cal_link,
+        )
+
+    calendar_status = str(execution_status.get("Calendar", ""))
+    is_client_error = (
+        "Slot Unavailable" in calendar_status
+        or "Missing Event ID" in calendar_status
+        or "Invalid" in calendar_status
+        or "Invalid" in message
+    )
+    response_body = BookingRescheduleResponse(
+        success=False,
+        message=message or "Unable to reschedule your appointment right now.",
+        execution_status=execution_status,
+        calendar_link=None,
+    )
+
+    if is_client_error:
+        logger.warning(
+            "Reschedule rejected (400) for event_id=%s (%s %s): %s",
+            payload.event_id,
+            payload.new_date,
+            payload.new_time,
+            response_body.message,
+        )
+        return JSONResponse(status_code=400, content=response_body.model_dump())
+
+    logger.error(
+        "Reschedule failed (500) for event_id=%s (%s %s): %s",
+        payload.event_id,
+        payload.new_date,
+        payload.new_time,
         response_body.message,
     )
     return JSONResponse(status_code=500, content=response_body.model_dump())
