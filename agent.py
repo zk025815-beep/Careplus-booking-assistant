@@ -424,6 +424,8 @@ def chat_with_assistant(user_message: str, history: list) -> dict:
 
     metadata = {
         "rag_used": False,
+        "retrieval_mode": None,
+        "retrieval_results": [],
         "workspace_tools_used": [],
         "tools_used": [],
         "retrieved_chunks": [],
@@ -522,11 +524,28 @@ def chat_with_assistant(user_message: str, history: list) -> dict:
             try:
                 if fn_name == "search_clinic_knowledge_base":
                     rag_result = search_clinic_knowledge_base(fn_args.get("query", ""))
+                    retrieval_mode = rag_result.get("retrieval_mode", "hybrid")
+                    tool_label = (
+                        "Hybrid RAG (ChromaDB + BM25)"
+                        if retrieval_mode == "hybrid"
+                        else "ChromaDB RAG"
+                    )
                     metadata["rag_used"] = True
-                    _append_unique(metadata["tools_used"], "ChromaDB RAG")
+                    metadata["retrieval_mode"] = retrieval_mode
+                    _append_unique(metadata["tools_used"], tool_label)
                     for chunk in rag_result.get("chunks", []):
                         _append_unique(metadata["retrieved_chunks"], chunk)
-                    metadata["execution_status"]["ChromaDB RAG"] = rag_result.get("status", "Failed")
+                    existing_texts = {
+                        item.get("text")
+                        for item in metadata["retrieval_results"]
+                        if isinstance(item, dict)
+                    }
+                    for item in rag_result.get("results", []):
+                        item_text = item.get("text")
+                        if item_text not in existing_texts:
+                            metadata["retrieval_results"].append(item)
+                            existing_texts.add(item_text)
+                    metadata["execution_status"][tool_label] = rag_result.get("status", "Failed")
                     tool_output = rag_result.get("text", "")
 
                 elif fn_name == "get_available_slots":

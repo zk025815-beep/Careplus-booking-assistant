@@ -313,21 +313,56 @@ def _status_icon(status_text: str) -> str:
 def render_reasoning_expander(metadata: dict):
     """Displays RAG usage, Workspace tools, retrieved chunks, and API execution status."""
     metadata = metadata or {}
-    rag_label = "Triggered" if metadata.get("rag_used") else "Not triggered"
+    if metadata.get("rag_used"):
+        mode = str(metadata.get("retrieval_mode") or "").strip().lower()
+        mode_labels = {
+            "hybrid": "Triggered — Hybrid Search (ChromaDB + BM25 RRF)",
+            "vector": "Triggered — Vector Search (ChromaDB)",
+            "bm25": "Triggered — Keyword Search (BM25)",
+        }
+        rag_label = mode_labels.get(mode, "Triggered")
+    else:
+        rag_label = "Not triggered"
     workspace_tools = metadata.get("workspace_tools_used") or []
     workspace_label = ", ".join(workspace_tools) if workspace_tools else "Not triggered"
     retrieved_chunks = metadata.get("retrieved_chunks") or []
+    retrieval_results = metadata.get("retrieval_results") or []
+    meta_by_text = {
+        r.get("text"): r
+        for r in retrieval_results
+        if isinstance(r, dict) and r.get("text")
+    }
     execution_status = metadata.get("execution_status") or {}
 
     with st.expander("View AI Reasoning & Sources", expanded=False):
         st.markdown("**Tools & Sources**")
-        st.markdown(f"- **RAG (ChromaDB):** {rag_label}")
+        st.markdown(f"- **RAG Retrieval:** {rag_label}")
         st.markdown(f"- **Google Workspace Tools:** {workspace_label}")
 
         st.markdown("**Retrieved Knowledge Base Chunks**")
         if retrieved_chunks:
             for idx, chunk in enumerate(retrieved_chunks, start=1):
-                st.markdown(f"> **Chunk {idx}:** {chunk}")
+                chunk_meta = meta_by_text.get(chunk)
+                if chunk_meta:
+                    chunk_mode = chunk_meta.get("retrieval_mode") or metadata.get("retrieval_mode") or "unknown"
+                    rrf_score = chunk_meta.get("rrf_score")
+                    if rrf_score is not None:
+                        v_rank = chunk_meta.get("vector_rank")
+                        b_rank = chunk_meta.get("bm25_rank")
+                        v_label = f"#{v_rank}" if v_rank is not None else "-"
+                        b_label = f"#{b_rank}" if b_rank is not None else "-"
+                        st.markdown(
+                            f"> **Chunk {idx}** *(mode: `{chunk_mode}` | RRF: `{float(rrf_score):.4f}` | "
+                            f"Vector: {v_label}, BM25: {b_label})*: {chunk}"
+                        )
+                    else:
+                        score = chunk_meta.get("score")
+                        score_text = f" | score: `{float(score):.4f}`" if score is not None else ""
+                        st.markdown(
+                            f"> **Chunk {idx}** *(mode: `{chunk_mode}`{score_text})*: {chunk}"
+                        )
+                else:
+                    st.markdown(f"> **Chunk {idx}:** {chunk}")
         else:
             st.caption("No knowledge base chunks were retrieved for this response.")
 
@@ -384,11 +419,13 @@ def _call_chat_backend(prompt: str, messages: list[dict]) -> dict:
 
         tools_used = data.get("tools_used") or []
         retrieved_chunks = data.get("retrieved_chunks") or []
+        retrieval_mode = data.get("retrieval_mode")
+        retrieval_results = data.get("retrieval_results") or []
         pending_booking = data.get("pending_booking")
         pending_action = data.get("pending_action") or pending_booking
         execution_status = dict(data.get("execution_status") or {})
 
-        rag_used = bool(retrieved_chunks) or ("ChromaDB RAG" in tools_used)
+        rag_used = bool(retrieved_chunks) or any("rag" in str(t).lower() for t in tools_used)
         workspace_tools_used = list(data.get("workspace_tools_used") or [])
         if not workspace_tools_used:
             if "get_available_slots" in tools_used or "prepare_reschedule" in tools_used:
@@ -398,7 +435,12 @@ def _call_chat_backend(prompt: str, messages: list[dict]) -> dict:
 
         if not execution_status:
             if rag_used:
-                execution_status["ChromaDB RAG"] = "Success"
+                rag_status_label = (
+                    "Hybrid RAG (ChromaDB + BM25)"
+                    if retrieval_mode == "hybrid"
+                    else "ChromaDB RAG"
+                )
+                execution_status[rag_status_label] = "Success"
             if "Google Calendar (Availability)" in workspace_tools_used:
                 execution_status["Calendar (Availability)"] = "Success"
             if "Google Sheets (Lookup)" in workspace_tools_used:
@@ -420,6 +462,8 @@ def _call_chat_backend(prompt: str, messages: list[dict]) -> dict:
             "pending_booking": pending_booking,
             "metadata": {
                 "rag_used": rag_used,
+                "retrieval_mode": retrieval_mode,
+                "retrieval_results": retrieval_results,
                 "workspace_tools_used": workspace_tools_used,
                 "tools_used": tools_used,
                 "retrieved_chunks": retrieved_chunks,

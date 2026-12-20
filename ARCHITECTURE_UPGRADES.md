@@ -199,3 +199,74 @@ In a Human-in-the-Loop workflow, there is an inherent time gap (**Time-of-Check 
 
 **Q3: Why do `lookup_appointment`, `prepare_cancellation`, and `prepare_reschedule` have different HITL boundaries?**  
 > Safety guardrails should match **blast radius**. `lookup_appointment` is a read-only operation, so executing it immediately upon receiving an email gives frictionless UX. Cancelling or rescheduling mutates external calendar state, updates the clinic ledger, and sends real emails to patients—so the destructive/mutating pipelines (`cancel_appointment_pipeline` and `reschedule_appointment_pipeline`) are **never** exposed in the LLM's `TOOLS` schema. The agent can only call staging tools (`prepare_cancellation` / `prepare_reschedule`) using validated `event_id` and `row_index` values copied from `lookup_appointment`, guaranteeing explicit human approval before any side effect fires.
+
+
+---
+
+## Upgrade 3: Hybrid Search (ChromaDB + BM25) & RAG Evaluation
+
+### What Changed
+- **`requirements.txt`**
+  - Added `rank-bm25>=0.2.2`.
+- **`rag_engine.py`**
+  - Preserved `chroma_client`, `embedding_fn` (`all-MiniLM-L6-v2`), `collection` (`clinic_knowledge_base`), and `CLINIC_DOCS`.
+  - Added `_tokenize()` with lowercase regex extraction, comma stripping inside numbers (`"Rs. 2,500"` -> `"2500"`), light safe singularization (`"timings"` -> `"timing"`, `"sundays"` -> `"sunday"`, preserving `"rs"`, `"careplus"`, `"diagnosis"`), and stopword filtering with a non-empty fallback.
+  - Built an in-memory `BM25Plus` index (`_load_corpus_and_build_bm25()`) over the synced ChromaDB corpus (with safe empty-corpus handling).
+  - Implemented `_bm25_search()` with **zero-match baseline subtraction** because `rank_bm25.BM25Plus.get_scores()` adds a constant `delta * idf` even when `tf == 0`; excluding documents with `net_score <= 1e-9` prevents non-matching docs from polluting BM25 or RRF rankings.
+  - Implemented `reciprocal_rank_fusion()` (`score(d) = sum(1 / (k + rank_i(d)))`, default `k=60`) combining dense ChromaDB and sparse BM25 rankings into a single fused top-k list.
+  - Extended `search_clinic_knowledge_base(query, mode="hybrid", top_k=3, rrf_k=60)` to support `"hybrid"`, `"vector"`, and `"bm25"` modes (defaulting to `"hybrid"`) and return lightweight retrieval metadata (`retrieval_mode`, `rrf_k`, `results` with `rrf_score`, `vector_rank`, and `bm25_rank`) alongside `text`, `chunks`, and `status`.
+- **`agent.py`, `schemas.py`, `api.py`, `app.py`** (backward-compatible observability wiring)
+  - Kept the LLM tool schema for `search_clinic_knowledge_base(query)` and all FastAPI endpoint paths/contracts unchanged.
+  - Recorded `retrieval_mode` and `retrieval_results` inside `agent.py` metadata and labeled hybrid calls as `"Hybrid RAG (ChromaDB + BM25)"`.
+  - Added optional `retrieval_mode` and `retrieval_results` fields to `ChatResponse` in `schemas.py` and forwarded them in `POST /api/chat` (`api.py`).
+  - Updated Streamlit's **View AI Reasoning & Sources** expander (`app.py`) to display `Triggered — Hybrid Search (ChromaDB + BM25 RRF)` plus per-chunk RRF score and Vector/BM25 ranks in both direct and FastAPI modes.
+- **`eval_rag.py` & `RAG_BENCHMARK.md`** (new)
+  - Created a standalone CLI benchmark evaluating **15 realistic CarePlus Clinic queries** (5 Exact Pricing & Service, 5 Semantic / Symptom, 5 Policy & Timing) across `vector`, `bm25`, and `hybrid` modes.
+  - Reports **Hit Rate @ 1**, **Hit Rate @ 3**, **MRR**, **Average Latency (ms)**, category breakdowns, and per-query ranks, saving the Markdown report to `RAG_BENCHMARK.md`.
+
+### Why Dense-Only Search Fails on Exact Terms
+Bi-encoder embedding models like `all-MiniLM-L6-v2` compress an entire sentence into a single fixed-length vector representing *broad semantic meaning*. While great for paraphrases (*"I have a skin rash"* -> *"Skin & Dermatology Consultation"*), dense embeddings often blur or underweight **high-precision lexical tokens**:
+- **Prices & numeric codes:** `"Rs. 2,500"` vs `"Rs. 3,500"` or phone numbers like `"+92-300-1234567"` sit close together in embedding space because they share the same semantic type (currency / contact number).
+- **Proper nouns & local brand names:** `"SadaPay"`, `"JazzCash"`, `"Gulgasht Colony"`, or `"Multan"` may be rare or out-of-vocabulary subwords in a general-purpose English encoder.
+- **Short keyword queries:** A terse lookup like `"Rs. 2,500"` gives a dense encoder very little contextual signal to anchor on.
+
+Sparse keyword search (BM25) excels at exact term overlap and rare-token weighting, making dense + sparse retrieval strongly complementary.
+
+### How BM25 + Reciprocal Rank Fusion (RRF) Works
+1. **Sparse Scoring (`BM25Plus`):**
+   - BM25 scores a document based on **Term Frequency (TF)** with saturation (repeating a word 10 times doesn't make it 10× more relevant), **Inverse Document Frequency (IDF)** (rare words like `"sadapay"` carry more weight than `"clinic"`), and **document length normalization**.
+   - On a small knowledge base (`N = 6` chunks), standard `BM25Okapi` can produce zero or negative IDF for terms that appear in half or more of the chunks. `BM25Plus` uses `IDF = ln((N + 1) / df)`, which stays strictly positive.
+   - To avoid ranking unrelated chunks, the zero-match baseline (`sum(idf * delta)`) is subtracted from raw scores and only chunks with positive net lexical score are kept.
+2. **Dense Scoring (ChromaDB + `all-MiniLM-L6-v2`):**
+   - Retrieves semantically nearest chunks using vector distance.
+3. **Reciprocal Rank Fusion (RRF):**
+   - Raw cosine distances and unbounded BM25 scores live on incompatible scales. RRF ignores raw magnitudes and combines only **1-based ranks**:
+     $$\text{RRF}(d) = \sum_{r \in \{\text{vector}, \text{bm25}\}} \frac{1}{k + \text{rank}_r(d)}$$
+   - With default smoothing constant `k = 60`, a chunk ranked `#1` by **both** retrievers scores `1/61 + 1/61 = 0.0328`, while a chunk ranked `#1` by only one scores `0.0164`. Chunks supported by both semantic and exact signals rise naturally to the top without brittle score normalization or tuned linear weights.
+
+### What Hit Rate @ 3 and MRR Measure
+- **Hit Rate @ K (`Hit@3`):** The percentage of test queries for which at least one relevant chunk appears anywhere in the top `K` retrieved results (`0%` to `100%`). It answers: *"Did the retriever give the LLM the right context at all?"*
+- **MRR (Mean Reciprocal Rank):** The average of `1 / rank` for the **first** relevant chunk across all `Q` queries (`0` if missed):
+  $$\text{MRR} = \frac{1}{Q} \sum_{i=1}^{Q} \frac{1}{\text{rank}_i}$$
+  It answers: *"How close to position #1 did the right chunk land?"* A `#1` hit scores `1.0`, `#2` scores `0.5`, `#3` scores `0.333`, and a miss scores `0.0`.
+
+#### Actual Benchmark Results (`eval_rag.py`, 15 Queries, Top-K=3, RRF k=60)
+
+| Mode | Hit Rate @ 1 (%) | Hit Rate @ 3 (%) | MRR | Avg Latency (ms) |
+| :--- | :---: | :---: | :---: | :---: |
+| Vector (ChromaDB) | 80.0% (12/15) | 100.0% (15/15) | 0.9000 | 23.19 |
+| BM25 (Keyword) | 80.0% (12/15) | 86.7% (13/15) | 0.8333 | 0.19 |
+| **Hybrid (Vector + BM25 + RRF)** | **93.3% (14/15)** | 93.3% (14/15) | **0.9333** | 23.67 |
+
+> **Key Takeaway:** Hybrid Search improved **Hit Rate @ 1** from `80.0%` to **`93.3%`** (+13.3 pts) and **MRR** from `0.9000` to **`0.9333`** with less than **`0.5 ms`** of extra latency (`23.19 ms` -> `23.67 ms`). The single `Hit@3` miss (Query #15: *"How early should I reach the clinic before my appointment?"*) illustrates a classic **unweighted RRF trade-off**: the target chunk uses `"arrive 10 minutes prior"` rather than `"clinic"`/`"appointment"`, so three other chunks scored weak lexical hits on those generic words and outranked a lone `#1` vector hit. In larger corpora, this is addressed with weighted RRF (favoring dense slightly), stricter stopword/IDF filtering, or a cross-encoder reranker.
+
+### Interview Q&A (Hybrid RAG & Retrieval Evaluation)
+
+**Q1: Why combine dense vector search with BM25 instead of just using a better embedding model?**  
+> Even frontier embedding models compress text into fixed-dimension vectors, which inherently trades away exact lexical fidelity on numbers (`"Rs. 2,500"` vs `"Rs. 3,500"`), phone numbers, SKUs, error codes, and local proper nouns (`"SadaPay"`, `"JazzCash"`). BM25 runs in ~0.2 ms locally with zero GPU/API cost and gives exact term matching with IDF weighting. Pairing both captures both *paraphrased intent* and *exact keywords*, consistently lifting top-1 ranking accuracy.
+
+**Q2: Why use Reciprocal Rank Fusion (RRF) instead of a weighted linear sum like `0.5 * cosine + 0.5 * bm25`?**  
+> Cosine similarity is bounded (typically `[0, 1]`), while BM25 scores are unbounded and vary drastically with query length, term frequency, and corpus size. Directly adding them requires brittle min-max normalization or constant weight retuning whenever the knowledge base changes. RRF operates purely on **ordinal ranks** with a smoothing constant (`k = 60`), making it scale-invariant, parameter-light, and robust out of the box—though at larger scale, unweighted RRF can let multiple weak lexical matches outweigh a strong single-channel `#1` hit, which is why a cross-encoder reranker or weighted RRF is a common next stage.
+
+**Q3: Why track both Hit Rate @ 3 and MRR, and how does this fit into full RAG evaluation?**  
+> `Hit Rate @ 3` measures **recall** within the LLM's context window (did the right answer make it into the prompt?), while `MRR` measures **ranking precision** (did it land at `#1`, where LLMs pay the strongest attention and waste fewer tokens?). Together they isolate *retrieval quality* cleanly and deterministically without burning LLM tokens or dealing with noisy LLM-as-a-judge variance. In production, retrieval evals run fast on every chunking/embedding/ranking change in CI, complemented by end-to-end generation checks (faithfulness/groundedness and answer correctness) to catch cases where the right chunk was retrieved but misread by the LLM.

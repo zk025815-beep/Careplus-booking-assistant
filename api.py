@@ -130,6 +130,8 @@ def chat_endpoint(payload: ChatRequest) -> ChatResponse:
             tools_used=metadata.get("tools_used", []),
             workspace_tools_used=metadata.get("workspace_tools_used", []),
             retrieved_chunks=metadata.get("retrieved_chunks", []),
+            retrieval_mode=metadata.get("retrieval_mode"),
+            retrieval_results=metadata.get("retrieval_results", []),
             pending_action=result.get("pending_action"),
             pending_booking=result.get("pending_booking"),
             execution_status=metadata.get("execution_status", {}),

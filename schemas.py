@@ -31,6 +31,8 @@ class ChatResponse(BaseModel):
     tools_used: list[str] = Field(default_factory=list)
     workspace_tools_used: list[str] = Field(default_factory=list)
     retrieved_chunks: list[str] = Field(default_factory=list)
+    retrieval_mode: str | None = None
+    retrieval_results: list[dict] = Field(default_factory=list)
     pending_action: dict | None = None
     pending_booking: dict | None = None
     execution_status: dict[str, str] = Field(default_factory=dict)
