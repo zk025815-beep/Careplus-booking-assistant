@@ -1,7 +1,11 @@
 import html
 import logging
+import os
+import requests
 import streamlit as st
-from agent import chat_with_assistant, execute_confirmed_booking
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -314,20 +318,168 @@ def render_reasoning_expander(metadata: dict):
             st.caption("No external booking APIs were executed.")
 
 
-def process_query(prompt: str):
-    """Formats chat history, fetches structured response from agent, and updates state."""
-    st.session_state.pending_booking = None
+def _get_api_base_url() -> str:
+    """Returns normalized API_BASE_URL if configured, else empty string."""
+    return (os.getenv("API_BASE_URL") or "").strip().rstrip("/")
+
+
+def _build_tuple_history(messages: list[dict]) -> list[tuple[str, str]]:
+    """Converts message dicts into (user, assistant) tuple pairs without dropping messages."""
+    pairs: list[tuple[str, str]] = []
+    pending_user: str | None = None
+
+    for msg in messages:
+        role = msg.get("role")
+        content = str(msg.get("content", ""))
+        if role == "user":
+            if pending_user is not None:
+                pairs.append((pending_user, ""))
+            pending_user = content
+        elif role == "assistant":
+            if pending_user is not None:
+                pairs.append((pending_user, content))
+                pending_user = None
+            else:
+                pairs.append(("", content))
+
+    if pending_user is not None:
+        pairs.append((pending_user, ""))
+
+    return pairs
+
+
+def _call_chat_backend(prompt: str, messages: list[dict]) -> dict:
+    """Routes chat requests to FastAPI when API_BASE_URL is set, else direct Python agent."""
+    api_base_url = _get_api_base_url()
+    if api_base_url:
+        tuple_history = _build_tuple_history(messages)
+        resp = requests.post(
+            f"{api_base_url}/api/chat",
+            json={"message": prompt, "history": tuple_history},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        tools_used = data.get("tools_used") or []
+        retrieved_chunks = data.get("retrieved_chunks") or []
+        pending_booking = data.get("pending_booking")
+        execution_status = dict(data.get("execution_status") or {})
+
+        rag_used = bool(retrieved_chunks) or ("ChromaDB RAG" in tools_used)
+        workspace_tools_used = (
+            ["Google Calendar (Availability)"]
+            if "get_available_slots" in tools_used
+            else []
+        )
+
+        if not execution_status:
+            if rag_used:
+                execution_status["ChromaDB RAG"] = "Success"
+            if workspace_tools_used:
+                execution_status["Calendar (Availability)"] = "Success"
+            if pending_booking:
+                execution_status["Booking Confirmation"] = "Awaiting User Confirmation"
+
+        return {
+            "reply": data.get("reply", ""),
+            "pending_booking": pending_booking,
+            "metadata": {
+                "rag_used": rag_used,
+                "workspace_tools_used": workspace_tools_used,
+                "tools_used": tools_used,
+                "retrieved_chunks": retrieved_chunks,
+                "execution_status": execution_status,
+            },
+        }
+
+    from agent import chat_with_assistant
+
     history = [
         {"role": m["role"], "content": m["content"]}
-        for m in st.session_state.messages
+        for m in messages
     ]
+    return chat_with_assistant(prompt, history)
+
+
+def _confirm_booking_backend(booking: dict) -> dict:
+    """Routes booking confirmation to FastAPI when API_BASE_URL is set, else direct pipeline."""
+    api_base_url = _get_api_base_url()
+    if api_base_url:
+        payload = {
+            "name": booking["customer_name"],
+            "email": booking["email"],
+            "service": booking["service"],
+            "date": booking["date_str"],
+            "time": booking["time_str"],
+        }
+        resp = requests.post(
+            f"{api_base_url}/api/bookings/confirm",
+            json=payload,
+            timeout=60,
+        )
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+
+        execution_status = data.get("execution_status") or {}
+        if resp.ok and data.get("success"):
+            cal_link = data.get("calendar_link")
+            lines = [
+                f"✅ **{data.get('message')}**",
+                "",
+                f"- **Patient:** {booking['customer_name']}",
+                f"- **Email:** {booking['email']}",
+                f"- **Service:** {booking['service']}",
+                f"- **Date & Time:** {booking['date_str']} at {booking['time_str']}",
+            ]
+            if cal_link:
+                lines.append(f"- **Google Calendar Event:** [View Appointment]({cal_link})")
+            if any(str(status) != "Success" for status in execution_status.values()):
+                lines.append("")
+                lines.append(
+                    "_Your slot is reserved on Google Calendar. You can inspect step-by-step API status below._"
+                )
+            reply = "\n".join(lines)
+        else:
+            err_msg = (
+                data.get("message")
+                or data.get("detail")
+                or "We couldn't complete your booking right now. Please try again shortly."
+            )
+            if not execution_status:
+                execution_status = {"Backend API": f"Failed (HTTP {resp.status_code})"}
+            reply = f"⚠️ {err_msg}"
+
+        return {
+            "reply": reply,
+            "pending_booking": None,
+            "metadata": {
+                "rag_used": False,
+                "workspace_tools_used": ["Google Calendar", "Google Sheets", "Gmail"],
+                "tools_used": ["book_appointment_pipeline"],
+                "retrieved_chunks": [],
+                "execution_status": execution_status,
+            },
+        }
+
+    from agent import execute_confirmed_booking
+
+    return execute_confirmed_booking(booking)
+
+
+def process_query(prompt: str):
+    """Formats chat history, fetches structured response via API or direct agent, and updates state."""
+    st.session_state.pending_booking = None
+    prior_messages = list(st.session_state.messages)
 
     st.session_state.messages.append({"role": "user", "content": prompt})
 
     try:
-        result = chat_with_assistant(prompt, history)
+        result = _call_chat_backend(prompt, prior_messages)
     except Exception as e:
-        logger.error("Unhandled UI error during chat_with_assistant: %s", e, exc_info=True)
+        logger.error("Unhandled UI error during chat processing: %s", e, exc_info=True)
         result = {
             "reply": "Sorry, something went wrong while processing your request. Please try again.",
             "pending_booking": None,
@@ -390,9 +542,9 @@ if st.session_state.pending_booking:
     if col_confirm.button("Confirm Booking", type="primary", use_container_width=True, key="confirm_booking_btn"):
         with st.spinner("Finalizing your appointment..."):
             try:
-                booking_result = execute_confirmed_booking(booking)
+                booking_result = _confirm_booking_backend(booking)
             except Exception as e:
-                logger.error("Unhandled UI error during execute_confirmed_booking: %s", e, exc_info=True)
+                logger.error("Unhandled UI error during booking confirmation: %s", e, exc_info=True)
                 booking_result = {
                     "reply": "We couldn't complete your booking right now. Please try again shortly.",
                     "pending_booking": None,

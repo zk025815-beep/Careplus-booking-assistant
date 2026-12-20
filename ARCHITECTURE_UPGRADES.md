@@ -99,3 +99,47 @@ In real deployments, external APIs (OpenRouter, Google Calendar, Sheets, Gmail) 
 
 **Q3: How do you handle partial failures in a multi-API booking pipeline (e.g., Calendar succeeds, Sheets or Gmail fails)?**  
 > By separating critical and non-critical steps. Creating the Google Calendar event is the source of truth for the slot—if it fails, the pipeline stops and reports an error without logging or emailing a non-existent booking. Once the Calendar event succeeds, Sheets logging and Gmail confirmation run in independent `try/except` blocks. If either fails, the error is logged with full context for retry/alerting, the pipeline returns `partial_success` with the exact per-service status map, and the user still gets their confirmed appointment and Calendar link.
+
+---
+
+## Upgrade 1: FastAPI & Pydantic Backend Decoupling
+
+### What Changed
+- **`schemas.py`** (new)
+  - Defined Pydantic v2 request/response contracts: `ChatRequest`, `ChatResponse`, `BookingConfirmRequest`, `BookingConfirmResponse`, `SlotsResponse`, and `HealthResponse`.
+  - Added strict field validation (stripping whitespace, rejecting blank messages/names/services, validating email format, `YYYY-MM-DD` date, and 24-hour `HH:MM` time) without requiring extra external email-validator packages.
+  - Included optional backward-compatible metadata fields (`execution_status` on `ChatResponse`, `calendar_link` on `BookingConfirmResponse`) so the UI keeps full observability and clickable Calendar links in API mode.
+- **`api.py`** (new)
+  - Initialized a FastAPI application titled `"CarePlus Clinic AI API"` (`version="1.0.0"`) with configurable `CORSMiddleware` (`CORS_ORIGINS` env var, defaulting to `["*"]`) and structured logging.
+  - Exposed four REST endpoints using synchronous `def` handlers (automatically dispatched to FastAPI's threadpool for blocking I/O):
+    - `GET /health`: Non-blocking health check reporting ChromaDB document count, LLM configuration status, and Google Workspace readiness without triggering OAuth flows.
+    - `POST /api/chat`: Invokes `chat_with_assistant()` and returns a validated `ChatResponse`.
+    - `GET /api/slots?date=YYYY-MM-DD`: Validates the date format (`400` on invalid input), calls `get_available_slots()`, and returns `SlotsResponse`.
+    - `POST /api/bookings/confirm`: Calls `book_appointment_pipeline()`, returning `200` on `success`/`partial_success`, `400` on unavailable slot/client errors, and `500` on upstream failures with structured `BookingConfirmResponse` payloads.
+- **`app.py`** (updated — dual-mode support)
+  - Added `API_BASE_URL` detection via `_get_api_base_url()`.
+  - When `API_BASE_URL` is set, chat turns (`_call_chat_backend`) and booking confirmations (`_confirm_booking_backend`) call the FastAPI REST endpoints via `requests.post(...)`, converting session history into `(user, assistant)` tuples via `_build_tuple_history()` without dropping standalone assistant messages.
+  - When `API_BASE_URL` is unset, `app.py` lazily imports `agent.py` and runs the exact existing direct Python calls. All dark UI CSS, hero layout, confirmation card markup, and reasoning expander behavior remain unchanged.
+- **`requirements.txt`** (updated)
+  - Added `fastapi>=0.115.0`, `uvicorn>=0.30.0`, `pydantic>=2.0.0`, and `requests>=2.31.0`.
+
+### Why Decoupling Matters in Production
+- **Multi-Client Reusability:** Wrapping AI orchestration in a REST API lets the same backend serve Streamlit, a React/Next.js web app, mobile clients, WhatsApp bots, or voice receptionists without duplicating LLM or booking logic.
+- **Independent Scaling & Resource Isolation:** Streamlit only renders lightweight UI state, while FastAPI hosts heavier dependencies (ChromaDB, `sentence-transformers`, Google API clients, OpenRouter calls). Each layer can scale, restart, and deploy independently.
+- **Typed Contracts & Self-Documenting API:** Pydantic enforces schema correctness at the HTTP boundary and powers FastAPI's automatic OpenAPI/Swagger docs (`/docs`) and ReDoc (`/redoc`).
+- **Clear HTTP Semantics & Testability:** Distinguishing `400` (client/slot conflicts), `422` (schema validation errors), and `500` (upstream/internal errors) simplifies monitoring, alerting, retry policies, and automated API testing via `TestClient`.
+
+### How Dual-Mode Keeps Free Cloud Hosting Working
+- **Streamlit Community Cloud (No Extra Server Required):** Leave `API_BASE_URL` unset. `app.py` falls back seamlessly to direct Python calls into `agent.py` and `google_services.py`, keeping free single-service hosting working with zero infrastructure changes.
+- **Decoupled Local or Cloud API Mode:** Start the backend with `uvicorn api:app --reload` (or deploy it to Render/Railway/Fly.io/Cloud Run) and set `API_BASE_URL=http://localhost:8000` (or the hosted API URL). Because `agent.py` is imported lazily only in direct mode, a frontend-only host doesn't even require `OPENROUTER_API_KEY` or Google OAuth secrets.
+
+### Interview Q&A (FastAPI, Pydantic & REST API Design)
+
+**Q1: Why did you declare the FastAPI endpoints with `def` instead of `async def`?**  
+> In FastAPI, `async def` endpoints run directly on the main asyncio event loop. Because `chat_with_assistant()`, ChromaDB queries, and Google API Python client calls are synchronous and blocking, putting them inside `async def` would stall the entire event loop and degrade concurrency. Declaring handlers with standard `def` tells FastAPI to execute each request safely in its external worker threadpool, keeping `/health` and concurrent requests responsive.
+
+**Q2: What role does Pydantic v2 play at the API boundary, and why validate inputs there if `agent.py` already validates bookings?**  
+> Pydantic enforces **defense-in-depth** and a strict **API contract** before business logic ever executes. Requests with blank messages, malformed emails, invalid `YYYY-MM-DD` dates, or bad `HH:MM` times fail fast with structured `422 Unprocessable Entity` errors instead of consuming LLM tokens or Google Calendar quota. On the outbound side, `response_model` guarantees consistent JSON shapes, prevents accidental leakage of internal fields, and automatically generates accurate OpenAPI specifications.
+
+**Q3: How should you design HTTP status codes and payloads for a side-effecting AI booking endpoint like `POST /api/bookings/confirm`?**  
+> Match status codes to root causes so clients and monitors can react properly: `200 OK` when the critical action (Calendar event) succeeds—even on `partial_success` where Sheets or Gmail degrade, with the exact per-service status map in `execution_status`; `400 Bad Request` for recoverable domain conflicts like a race-condition slot conflict discovered during re-verification; `422 Unprocessable Entity` for schema validation failures; and `500 Internal Server Error` for unexpected/upstream Calendar failures. Also configure `CORSMiddleware` explicitly per environment (`allow_credentials=False` when origins are `["*"]`) rather than blindly allowing credentials with wildcard origins.
