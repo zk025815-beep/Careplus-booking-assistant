@@ -1,5 +1,13 @@
+import logging
 import chromadb
 from chromadb.utils import embedding_functions
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 
 # Persistent local ChromaDB storage inside ./chroma_db
 chroma_client = chromadb.PersistentClient(path="./chroma_db")
@@ -29,10 +37,21 @@ if collection.count() == 0:
     )
 
 
-def search_clinic_knowledge_base(query: str) -> str:
+def search_clinic_knowledge_base(query: str) -> dict:
     """Queries the RAG vector store for clinic policies, timings, services, and FAQs."""
-    results = collection.query(query_texts=[query], n_results=3)
-    retrieved_chunks = results["documents"][0]
-    return "\n\n".join(retrieved_chunks)
-
-    # 1
+    try:
+        results = collection.query(query_texts=[query], n_results=3)
+        retrieved_chunks = results.get("documents", [[]])[0]
+        logger.info("RAG query='%s' returned %d chunks", query, len(retrieved_chunks))
+        return {
+            "text": "\n\n".join(retrieved_chunks),
+            "chunks": retrieved_chunks,
+            "status": "Success",
+        }
+    except Exception as e:
+        logger.error("ChromaDB query failed for query='%s': %s", query, e, exc_info=True)
+        return {
+            "text": "The clinic knowledge base is temporarily unavailable. Please try again shortly.",
+            "chunks": [],
+            "status": "Failed",
+        }

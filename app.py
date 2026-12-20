@@ -1,5 +1,14 @@
+import html
+import logging
 import streamlit as st
-from agent import chat_with_assistant
+from agent import chat_with_assistant, execute_confirmed_booking
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 
 # Page Configuration
 st.set_page_config(
@@ -102,7 +111,62 @@ html, body, .stApp {
     margin-bottom: 0.35rem !important;
 }
 
-/* Quick Prompt Cards (Buttons) */
+/* Reasoning & Sources Expander */
+[data-testid="stExpander"] {
+    background-color: #0F172A !important;
+    border: 1px solid #1E293B !important;
+    border-radius: 10px !important;
+    margin-top: 0.6rem !important;
+}
+
+[data-testid="stExpander"] summary {
+    color: #94A3B8 !important;
+    font-size: 0.84rem !important;
+    font-weight: 500 !important;
+}
+
+[data-testid="stExpander"] summary:hover {
+    color: #38BDF8 !important;
+}
+
+/* Human-in-the-Loop Confirmation Card */
+.confirm-card {
+    background-color: #111827;
+    border: 1px solid #38BDF8;
+    border-radius: 14px;
+    padding: 1.25rem;
+    margin: 0.75rem 0 1rem 0;
+    box-shadow: 0 4px 20px rgba(56, 189, 248, 0.1);
+}
+
+.confirm-card-title {
+    color: #38BDF8;
+    font-size: 0.92rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin: 0 0 0.85rem 0;
+}
+
+.confirm-grid {
+    display: grid;
+    grid-template-columns: 110px 1fr;
+    row-gap: 0.45rem;
+    column-gap: 0.75rem;
+    font-size: 0.92rem;
+}
+
+.confirm-label {
+    color: #94A3B8;
+    font-weight: 500;
+}
+
+.confirm-value {
+    color: #F8FAFC;
+    font-weight: 600;
+}
+
+/* Quick Prompt Cards & Secondary Buttons */
 div.stButton > button {
     background-color: #111827 !important;
     color: #E2E8F0 !important;
@@ -122,6 +186,22 @@ div.stButton > button:hover {
     color: #FFFFFF !important;
     transform: translateY(-2px);
     box-shadow: 0 6px 16px rgba(56, 189, 248, 0.12) !important;
+}
+
+/* Primary Confirm Booking Button */
+div.stButton > button[kind="primary"],
+div.stButton > button[data-testid="stBaseButton-primary"] {
+    background-color: #0284C7 !important;
+    border: 1px solid #38BDF8 !important;
+    color: #FFFFFF !important;
+    text-align: center !important;
+    min-height: 46px !important;
+}
+
+div.stButton > button[kind="primary"]:hover,
+div.stButton > button[data-testid="stBaseButton-primary"]:hover {
+    background-color: #0369A1 !important;
+    border-color: #7DD3FC !important;
 }
 
 /* Bottom Chat Input Bar */
@@ -172,6 +252,7 @@ with st.sidebar:
     st.markdown("---")
     if st.button("🗑️ Clear Conversation", use_container_width=True):
         st.session_state.messages = []
+        st.session_state.pending_booking = None
         st.rerun()
 
 # Hero Header
@@ -189,29 +270,167 @@ st.markdown(
 # Initialize Session State
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "pending_booking" not in st.session_state:
+    st.session_state.pending_booking = None
+
+
+def _status_icon(status_text: str) -> str:
+    lower = status_text.lower()
+    if "success" in lower:
+        return "✅"
+    if "fail" in lower or "cancel" in lower:
+        return "❌"
+    if "awaiting" in lower:
+        return "⏳"
+    return "⚪"
+
+
+def render_reasoning_expander(metadata: dict):
+    """Displays RAG usage, Workspace tools, retrieved chunks, and API execution status."""
+    metadata = metadata or {}
+    rag_label = "Triggered" if metadata.get("rag_used") else "Not triggered"
+    workspace_tools = metadata.get("workspace_tools_used") or []
+    workspace_label = ", ".join(workspace_tools) if workspace_tools else "Not triggered"
+    retrieved_chunks = metadata.get("retrieved_chunks") or []
+    execution_status = metadata.get("execution_status") or {}
+
+    with st.expander("View AI Reasoning & Sources", expanded=False):
+        st.markdown("**Tools & Sources**")
+        st.markdown(f"- **RAG (ChromaDB):** {rag_label}")
+        st.markdown(f"- **Google Workspace Tools:** {workspace_label}")
+
+        st.markdown("**Retrieved Knowledge Base Chunks**")
+        if retrieved_chunks:
+            for idx, chunk in enumerate(retrieved_chunks, start=1):
+                st.markdown(f"> **Chunk {idx}:** {chunk}")
+        else:
+            st.caption("No knowledge base chunks were retrieved for this response.")
+
+        st.markdown("**API Execution Status**")
+        if execution_status:
+            for step_name, step_status in execution_status.items():
+                st.markdown(f"- {_status_icon(str(step_status))} **{step_name}:** {step_status}")
+        else:
+            st.caption("No external booking APIs were executed.")
+
 
 def process_query(prompt: str):
-    """Formats chat history and fetches response from backend agent."""
-    history_tuples = []
-    msgs = st.session_state.messages
-    for i in range(0, len(msgs) - 1, 2):
-        if msgs[i]["role"] == "user" and msgs[i + 1]["role"] == "assistant":
-            history_tuples.append((msgs[i]["content"], msgs[i + 1]["content"]))
+    """Formats chat history, fetches structured response from agent, and updates state."""
+    st.session_state.pending_booking = None
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state.messages
+    ]
 
     st.session_state.messages.append({"role": "user", "content": prompt})
 
     try:
-        response = chat_with_assistant(prompt, history_tuples)
-    except TypeError:
-        response = chat_with_assistant(prompt)
+        result = chat_with_assistant(prompt, history)
+    except Exception as e:
+        logger.error("Unhandled UI error during chat_with_assistant: %s", e, exc_info=True)
+        result = {
+            "reply": "Sorry, something went wrong while processing your request. Please try again.",
+            "pending_booking": None,
+            "metadata": {
+                "rag_used": False,
+                "workspace_tools_used": [],
+                "tools_used": [],
+                "retrieved_chunks": [],
+                "execution_status": {"App": "Failed"},
+            },
+        }
 
-    st.session_state.messages.append({"role": "assistant", "content": response})
+    st.session_state.messages.append({
+        "role": "assistant",
+        "content": result["reply"],
+        "metadata": result.get("metadata", {}),
+    })
+    st.session_state.pending_booking = result.get("pending_booking")
+
 
 # Render Existing Chat History
 for msg in st.session_state.messages:
     avatar = "🧑‍💻" if msg["role"] == "user" else "🩺"
     with st.chat_message(msg["role"], avatar=avatar):
         st.markdown(msg["content"])
+        if msg["role"] == "assistant":
+            render_reasoning_expander(msg.get("metadata", {}))
+
+# Render Human-in-the-Loop Confirmation Card when a booking is staged
+if st.session_state.pending_booking:
+    booking = st.session_state.pending_booking
+    name_esc = html.escape(str(booking.get("customer_name", "")))
+    email_esc = html.escape(str(booking.get("email", "")))
+    service_esc = html.escape(str(booking.get("service", "")))
+    date_esc = html.escape(str(booking.get("date_str", "")))
+    time_esc = html.escape(str(booking.get("time_str", "")))
+
+    st.markdown(
+        f"""
+        <div class="confirm-card">
+            <div class="confirm-card-title">Review &amp; Confirm Appointment</div>
+            <div class="confirm-grid">
+                <div class="confirm-label">Patient</div>
+                <div class="confirm-value">{name_esc}</div>
+                <div class="confirm-label">Email</div>
+                <div class="confirm-value">{email_esc}</div>
+                <div class="confirm-label">Service</div>
+                <div class="confirm-value">{service_esc}</div>
+                <div class="confirm-label">Date</div>
+                <div class="confirm-value">{date_esc}</div>
+                <div class="confirm-label">Time</div>
+                <div class="confirm-value">{time_esc}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col_confirm, col_cancel = st.columns(2)
+    if col_confirm.button("Confirm Booking", type="primary", use_container_width=True, key="confirm_booking_btn"):
+        with st.spinner("Finalizing your appointment..."):
+            try:
+                booking_result = execute_confirmed_booking(booking)
+            except Exception as e:
+                logger.error("Unhandled UI error during execute_confirmed_booking: %s", e, exc_info=True)
+                booking_result = {
+                    "reply": "We couldn't complete your booking right now. Please try again shortly.",
+                    "pending_booking": None,
+                    "metadata": {
+                        "rag_used": False,
+                        "workspace_tools_used": ["Google Calendar", "Google Sheets", "Gmail"],
+                        "tools_used": ["book_appointment_pipeline"],
+                        "retrieved_chunks": [],
+                        "execution_status": {
+                            "Calendar": "Failed",
+                            "Sheets": "Not Run",
+                            "Gmail": "Not Run",
+                        },
+                    },
+                }
+
+        st.session_state.pending_booking = None
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": booking_result["reply"],
+            "metadata": booking_result.get("metadata", {}),
+        })
+        st.rerun()
+
+    if col_cancel.button("Cancel / Edit", use_container_width=True, key="cancel_booking_btn"):
+        st.session_state.pending_booking = None
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": "Booking cancelled. Let me know which details you'd like to update (name, email, service, date, or time).",
+            "metadata": {
+                "rag_used": False,
+                "workspace_tools_used": [],
+                "tools_used": [],
+                "retrieved_chunks": [],
+                "execution_status": {"Booking Confirmation": "Cancelled by User"},
+            },
+        })
+        st.rerun()
 
 # Starter Prompt Cards (Only visible when chat is empty)
 if not st.session_state.messages:
@@ -233,23 +452,6 @@ if not st.session_state.messages:
 
 # Main Chat Input
 if user_prompt := st.chat_input("Ask about treatments, prices, or book a slot..."):
-    with st.chat_message("user", avatar="🧑‍💻"):
-        st.markdown(user_prompt)
-
-    with st.chat_message("assistant", avatar="🩺"):
-        with st.spinner("Checking clinic records..."):
-            history_tuples = []
-            msgs = st.session_state.messages
-            for i in range(0, len(msgs) - 1, 2):
-                if msgs[i]["role"] == "user" and msgs[i + 1]["role"] == "assistant":
-                    history_tuples.append((msgs[i]["content"], msgs[i + 1]["content"]))
-
-            try:
-                reply = chat_with_assistant(user_prompt, history_tuples)
-            except TypeError:
-                reply = chat_with_assistant(user_prompt)
-
-            st.markdown(reply)
-
-    st.session_state.messages.append({"role": "user", "content": user_prompt})
-    st.session_state.messages.append({"role": "assistant", "content": reply})
+    with st.spinner("Checking clinic records..."):
+        process_query(user_prompt)
+    st.rerun()
