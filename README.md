@@ -3,7 +3,7 @@
 An agentic medical and dental clinic receptionist powered by **Hybrid RAG** (`ChromaDB` + `BM25Plus` + RRF), a decoupled **FastAPI + Pydantic v2** backend, and code-enforced **Human-in-the-Loop (HITL)** safety.
 Delivers low-latency **Groq** inference (`openai/gpt-oss-120b`) with automatic **OpenRouter** fallback and real-time **Google Workspace** sync across Calendar, Sheets, and Gmail.
 
-**[Live Demo (Streamlit Community Cloud)](https://your-app-name.streamlit.app)** *(replace with deployed URL)* · **[Architecture Upgrades](ARCHITECTURE_UPGRADES.md)** · **[RAG Benchmark](RAG_BENCHMARK.md)**
+**[Live Demo (Streamlit Community Cloud)](https://careplus-booking-assistantgit.streamlit.app/)** · **[Architecture Upgrades](ARCHITECTURE_UPGRADES.md)** · **[RAG Benchmark](RAG_BENCHMARK.md)**
 
 ---
 
