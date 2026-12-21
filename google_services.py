@@ -1,6 +1,7 @@
 import os
 import base64
 import logging
+import threading
 from datetime import datetime,date, timezone,timedelta
 from email.mime.text import MIMEText
 import streamlit as st
@@ -28,6 +29,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+_services_lock = threading.Lock()
 _services = None
 
 
@@ -67,22 +69,24 @@ def init_google_services():
                 "token.json not found. Add GOOGLE_TOKEN_JSON to Streamlit Cloud Secrets."
             )
 
-    calendar_service = build("calendar", "v3", credentials=creds)
-    sheets_service = build("sheets", "v4", credentials=creds)
-    gmail_service = build("gmail", "v1", credentials=creds)
+    calendar_service = build("calendar", "v3", credentials=creds, cache_discovery=False)
+    sheets_service = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    gmail_service = build("gmail", "v1", credentials=creds, cache_discovery=False)
     logger.info("Google Workspace services initialized successfully.")
     return calendar_service, sheets_service, gmail_service
 
 
 def get_google_services():
-    """Lazily initializes and caches Google API clients so imports never crash the app."""
+    """Thread-safe lazy singleton initializer for Google API clients."""
     global _services
     if _services is None:
-        try:
-            _services = init_google_services()
-        except Exception as e:
-            logger.error("Failed to initialize Google services: %s", e, exc_info=True)
-            return None, None, None
+        with _services_lock:
+            if _services is None:
+                try:
+                    _services = init_google_services()
+                except Exception as e:
+                    logger.error("Failed to initialize Google services: %s", e, exc_info=True)
+                    return None, None, None
     return _services
 
 

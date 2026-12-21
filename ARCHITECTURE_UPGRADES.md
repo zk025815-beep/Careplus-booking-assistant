@@ -270,3 +270,37 @@ Sparse keyword search (BM25) excels at exact term overlap and rare-token weighti
 
 **Q3: Why track both Hit Rate @ 3 and MRR, and how does this fit into full RAG evaluation?**  
 > `Hit Rate @ 3` measures **recall** within the LLM's context window (did the right answer make it into the prompt?), while `MRR` measures **ranking precision** (did it land at `#1`, where LLMs pay the strongest attention and waste fewer tokens?). Together they isolate *retrieval quality* cleanly and deterministically without burning LLM tokens or dealing with noisy LLM-as-a-judge variance. In production, retrieval evals run fast on every chunking/embedding/ranking change in CI, complemented by end-to-end generation checks (faithfulness/groundedness and answer correctness) to catch cases where the right chunk was retrieved but misread by the LLM.
+
+---
+
+## Upgrade 4: Response Latency Optimization (Groq Primary + OpenRouter Fallback & Singleton Caching)
+
+### What Changed
+- **`config.py` & `.env.example`**
+  - Added `get_secret()` helper to read values from environment variables first, then safely fall back to `st.secrets` (preventing errors when running FastAPI or CLI scripts without Streamlit secrets).
+  - Added `GROQ_API_KEY` and `GROQ_MODEL` (defaulting to `llama-3.3-70b-versatile`) alongside existing OpenRouter configuration, updating startup validation to accept either key.
+  - Added `.env.example` documenting Groq, OpenRouter, Google Workspace, and optional FastAPI environment variables.
+- **`agent.py`**
+  - Configured Groq's OpenAI-compatible endpoint (`https://api.groq.com/openai/v1`) with `llama-3.3-70b-versatile` as the primary LLM singleton client (`timeout=20.0`, `max_retries=0` when OpenRouter fallback is available so rate-limit/API errors fail over immediately without exponential backoff delay).
+  - Kept the existing OpenRouter client (`https://openrouter.ai/api/v1`) as an automatic fallback via `_call_llm_with_fallback()`, sticking to OpenRouter for the remainder of the turn once triggered.
+  - Converted tool-calling assistant messages to clean standard OpenAI dicts before appending to `messages`, avoiding cross-provider schema mismatches if a multi-step tool loop fails over from Groq to OpenRouter.
+  - Bounded prompt context to the last 8 conversation turns (`history[-8:]`), set `max_tokens=450`, and set `temperature=0.2` for faster, more deterministic tool calling.
+  - Added end-to-end millisecond latency measurement via `time.perf_counter()` inside a `try/finally` block, logging every response path: `INFO | agent | Response generated in 840 ms (provider=groq)`.
+- **`api.py`**
+  - Updated `GET /health` to report the active primary LLM provider (`groq` or `openrouter`), model name, and `fallback_configured` boolean without changing any endpoint contracts.
+- **`rag_engine.py`, `google_services.py`, `app.py`**
+  - Added thread-safe double-checked locking singletons (`get_rag_resources()` in `rag_engine.py` with one-time embedding warmup, and `get_google_services()` in `google_services.py` with `cache_discovery=False`).
+  - Added `@st.cache_resource` resource loaders in `app.py` for Cloud/direct mode so `SentenceTransformer`, ChromaDB, BM25, the `agent` module, and Google Workspace clients stay initialized once per process and never reload per message (skipped when `API_BASE_URL` is set to keep the FastAPI frontend lightweight).
+
+### Latency Comparison
+
+| Provider / Setup | Typical Chat Latency | Role |
+| :--- | :---: | :--- |
+| OpenRouter (`openai/gpt-4o-mini`) | ~5–6 s | Automatic fallback (missing key, rate limit, or error) |
+| **Groq (`llama-3.3-70b-versatile`)** | **~1 s (sub-second inference)** | **Primary LLM** (`history[-8:]`, `max_tokens=450`, `temperature=0.2`) |
+
+### Automatic Fallback & Reliability Strategy
+1. If `GROQ_API_KEY` is configured, every turn starts on Groq with `max_retries=0` (when OpenRouter is also configured) for instant failover instead of sleeping on retries.
+2. If `GROQ_API_KEY` is missing, or if Groq raises a `RateLimitError`, timeout, connection error, or API error, `_call_llm_with_fallback()` logs a warning and seamlessly retries the call on OpenRouter.
+3. Once a turn falls back to OpenRouter, subsequent tool-loop iterations in that same turn stay on OpenRouter to avoid repeatedly hitting a degraded/rate-limited Groq endpoint.
+4. Every turn logs its total wall-clock latency and active provider (`provider=groq` or `provider=openrouter`), giving immediate visibility into real-world latency and fallback events.

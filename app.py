@@ -379,6 +379,44 @@ def _get_api_base_url() -> str:
     return (os.getenv("API_BASE_URL") or "").strip().rstrip("/")
 
 
+@st.cache_resource(show_spinner=False)
+def _get_cached_rag_resources():
+    from rag_engine import get_rag_resources
+
+    return get_rag_resources()
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_google_services():
+    from google_services import get_google_services
+
+    services = get_google_services()
+    if services[0] is None:
+        raise RuntimeError("Google Workspace services unavailable")
+    return services
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_agent():
+    import agent
+
+    return agent
+
+
+def _warmup_direct_mode_resources():
+    """Initializes and caches RAG, Agent, and Google Workspace singletons once in Cloud/direct mode."""
+    _get_cached_rag_resources()
+    _get_cached_agent()
+    try:
+        _get_cached_google_services()
+    except Exception as exc:
+        logger.warning("Skipping Google Workspace warmup: %s", exc)
+
+
+if not _get_api_base_url():
+    _warmup_direct_mode_resources()
+
+
 def _build_tuple_history(messages: list[dict]) -> list[tuple[str, str]]:
     """Converts message dicts into (user, assistant) tuple pairs without dropping messages."""
     pairs: list[tuple[str, str]] = []
@@ -471,13 +509,13 @@ def _call_chat_backend(prompt: str, messages: list[dict]) -> dict:
             },
         }
 
-    from agent import chat_with_assistant
+    agent_mod = _get_cached_agent()
 
     history = [
         {"role": m["role"], "content": m["content"]}
         for m in messages
     ]
-    return chat_with_assistant(prompt, history)
+    return agent_mod.chat_with_assistant(prompt, history)
 
 
 def _execute_pending_action_backend(action: dict) -> dict:
@@ -621,17 +659,13 @@ def _execute_pending_action_backend(action: dict) -> dict:
             },
         }
 
-    from agent import (
-        execute_confirmed_booking,
-        execute_confirmed_cancellation,
-        execute_confirmed_reschedule,
-    )
+    agent_mod = _get_cached_agent()
 
     if action_type == "cancel":
-        return execute_confirmed_cancellation(action)
+        return agent_mod.execute_confirmed_cancellation(action)
     if action_type == "reschedule":
-        return execute_confirmed_reschedule(action)
-    return execute_confirmed_booking(action)
+        return agent_mod.execute_confirmed_reschedule(action)
+    return agent_mod.execute_confirmed_booking(action)
 
 
 def process_query(prompt: str):

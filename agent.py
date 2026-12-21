@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from datetime import datetime
 from openai import (
     OpenAI,
@@ -9,7 +10,14 @@ from openai import (
     APIStatusError,
 )
 
-from config import OPENROUTER_API_KEY, OPENROUTER_MODEL, TIMEZONE, LOCAL_TZ
+from config import (
+    GROQ_API_KEY,
+    GROQ_MODEL,
+    OPENROUTER_API_KEY,
+    OPENROUTER_MODEL,
+    TIMEZONE,
+    LOCAL_TZ,
+)
 from rag_engine import search_clinic_knowledge_base
 from google_services import (
     get_available_slots,
@@ -26,10 +34,71 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-client = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=OPENROUTER_API_KEY,
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+MAX_HISTORY_TURNS = 8
+LLM_MAX_TOKENS = 450
+LLM_TEMPERATURE = 0.2
+
+groq_client = (
+    OpenAI(
+        base_url=GROQ_BASE_URL,
+        api_key=GROQ_API_KEY,
+        timeout=20.0,
+        max_retries=0 if OPENROUTER_API_KEY else 1,
+    )
+    if GROQ_API_KEY
+    else None
 )
+
+openrouter_client = (
+    OpenAI(
+        base_url=OPENROUTER_BASE_URL,
+        api_key=OPENROUTER_API_KEY,
+        timeout=30.0,
+        max_retries=1,
+    )
+    if OPENROUTER_API_KEY
+    else None
+)
+
+client = groq_client or openrouter_client
+
+
+def _call_llm_with_fallback(messages: list, use_groq: bool) -> tuple[object, str, bool]:
+    """Calls Groq first when available and automatically falls back to OpenRouter on failure."""
+    if use_groq and groq_client is not None:
+        try:
+            response = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                tools=TOOLS,
+                tool_choice="auto",
+                max_tokens=LLM_MAX_TOKENS,
+                temperature=LLM_TEMPERATURE,
+            )
+            return response, "groq", True
+        except (RateLimitError, APIConnectionError, APIStatusError, APIError, Exception) as e:
+            if openrouter_client is None:
+                raise
+            logger.warning(
+                "Groq call failed (%s: %s); falling back to OpenRouter.",
+                type(e).__name__,
+                e,
+            )
+
+    if openrouter_client is None:
+        raise RuntimeError("No LLM client configured.")
+
+    response = openrouter_client.chat.completions.create(
+        model=OPENROUTER_MODEL,
+        messages=messages,
+        tools=TOOLS,
+        tool_choice="auto",
+        max_tokens=LLM_MAX_TOKENS,
+        temperature=LLM_TEMPERATURE,
+    )
+    return response, "openrouter", False
 
 TOOLS = [
     {
@@ -420,6 +489,9 @@ def _validate_reschedule_details(fn_args: dict) -> tuple[dict | None, str | None
 
 def chat_with_assistant(user_message: str, history: list) -> dict:
     """Runs the LLM tool loop and returns a structured reply, optional pending booking, and metadata."""
+    start_time = time.perf_counter()
+    use_groq = groq_client is not None
+    active_provider = "groq" if use_groq else ("openrouter" if openrouter_client is not None else "none")
     today_str = datetime.now(LOCAL_TZ).strftime("%A, %Y-%m-%d")
 
     metadata = {
@@ -450,13 +522,17 @@ def chat_with_assistant(user_message: str, history: list) -> dict:
         f"6. RESCHEDULING: Once the user identifies the appointment and desired new date, call `get_available_slots(new_date)` to show open slots. "
         f"Once they select a new time slot, call `prepare_reschedule` (which re-verifies slot availability and stages a confirmation card). "
         f"NEVER claim an appointment is rescheduled before the user explicitly clicks 'Confirm Reschedule'.\n"
-        f"7. NEVER claim an appointment is booked, cancelled, or rescheduled before the user clicks the confirmation button on the card."
+        f"7. NEVER claim an appointment is booked, cancelled, or rescheduled before the user clicks the confirmation button on the card.\n"
+        f"8. Keep responses concise, friendly, and clear."
     )
 
     messages = [{"role": "system", "content": system_prompt}]
 
+    # Keep only the most recent turns to minimize input tokens and latency.
+    recent_history = (history or [])[-MAX_HISTORY_TURNS:]
+
     # Support both dictionary and tuple history formats
-    for turn in history:
+    for turn in recent_history:
         if isinstance(turn, dict):
             content_val = turn.get("content", "")
             if isinstance(content_val, list):
@@ -472,270 +548,285 @@ def chat_with_assistant(user_message: str, history: list) -> dict:
 
     messages.append({"role": "user", "content": user_message})
 
-    for _ in range(6):
-        try:
-            response = client.chat.completions.create(
-                model=OPENROUTER_MODEL,
-                messages=messages,
-                tools=TOOLS,
-                tool_choice="auto",
-            )
-        except RateLimitError as e:
-            logger.warning("OpenRouter rate limit reached: %s", e)
-            metadata["execution_status"]["LLM"] = "Failed (Rate Limit)"
-            return {
-                "reply": "Our AI assistant is experiencing high demand right now. Please wait a few seconds and try again.",
-                "pending_action": None,
-                "pending_booking": None,
-                "metadata": metadata,
-            }
-        except (APIConnectionError, APIStatusError, APIError, Exception) as e:
-            logger.error("LLM call failed: %s", e, exc_info=True)
-            metadata["execution_status"]["LLM"] = "Failed"
-            return {
-                "reply": "I'm having trouble connecting to the AI service right now. Please try again in a moment.",
-                "pending_action": None,
-                "pending_booking": None,
-                "metadata": metadata,
-            }
-
-        assistant_msg = response.choices[0].message
-
-        if not assistant_msg.tool_calls:
-            return {
-                "reply": assistant_msg.content or "How else can I assist you today?",
-                "pending_action": None,
-                "pending_booking": None,
-                "metadata": metadata,
-            }
-
-        messages.append(assistant_msg)
-
-        for tool_call in assistant_msg.tool_calls:
-            fn_name = tool_call.function.name
+    try:
+        for _ in range(6):
             try:
-                fn_args = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError as e:
-                logger.warning("Invalid JSON arguments for tool '%s': %s", fn_name, e)
-                fn_args = {}
+                response, active_provider, use_groq = _call_llm_with_fallback(
+                    messages, use_groq
+                )
+            except RateLimitError as e:
+                logger.warning("LLM rate limit reached (provider=%s): %s", active_provider, e)
+                metadata["execution_status"]["LLM"] = "Failed (Rate Limit)"
+                return {
+                    "reply": "Our AI assistant is experiencing high demand right now. Please wait a few seconds and try again.",
+                    "pending_action": None,
+                    "pending_booking": None,
+                    "metadata": metadata,
+                }
+            except (APIConnectionError, APIStatusError, APIError, Exception) as e:
+                logger.error("LLM call failed (provider=%s): %s", active_provider, e, exc_info=True)
+                metadata["execution_status"]["LLM"] = "Failed"
+                return {
+                    "reply": "I'm having trouble connecting to the AI service right now. Please try again in a moment.",
+                    "pending_action": None,
+                    "pending_booking": None,
+                    "metadata": metadata,
+                }
 
-            logger.info("Tool call: %s | args=%s", fn_name, fn_args)
+            assistant_msg = response.choices[0].message
 
-            try:
-                if fn_name == "search_clinic_knowledge_base":
-                    rag_result = search_clinic_knowledge_base(fn_args.get("query", ""))
-                    retrieval_mode = rag_result.get("retrieval_mode", "hybrid")
-                    tool_label = (
-                        "Hybrid RAG (ChromaDB + BM25)"
-                        if retrieval_mode == "hybrid"
-                        else "ChromaDB RAG"
-                    )
-                    metadata["rag_used"] = True
-                    metadata["retrieval_mode"] = retrieval_mode
-                    _append_unique(metadata["tools_used"], tool_label)
-                    for chunk in rag_result.get("chunks", []):
-                        _append_unique(metadata["retrieved_chunks"], chunk)
-                    existing_texts = {
-                        item.get("text")
-                        for item in metadata["retrieval_results"]
-                        if isinstance(item, dict)
+            if not assistant_msg.tool_calls:
+                return {
+                    "reply": assistant_msg.content or "How else can I assist you today?",
+                    "pending_action": None,
+                    "pending_booking": None,
+                    "metadata": metadata,
+                }
+
+            messages.append({
+                "role": "assistant",
+                "content": assistant_msg.content,
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments or "{}",
+                        },
                     }
-                    for item in rag_result.get("results", []):
-                        item_text = item.get("text")
-                        if item_text not in existing_texts:
-                            metadata["retrieval_results"].append(item)
-                            existing_texts.add(item_text)
-                    metadata["execution_status"][tool_label] = rag_result.get("status", "Failed")
-                    tool_output = rag_result.get("text", "")
+                    for tc in assistant_msg.tool_calls
+                ],
+            })
 
-                elif fn_name == "get_available_slots":
-                    slot_result = get_available_slots(fn_args.get("date_str", ""))
-                    _append_unique(metadata["workspace_tools_used"], "Google Calendar (Availability)")
-                    _append_unique(metadata["tools_used"], "get_available_slots")
-                    metadata["execution_status"]["Calendar (Availability)"] = (
-                        "Success" if slot_result.get("status") == "success" else "Failed"
-                    )
-                    tool_output = json.dumps(slot_result)
+            for tool_call in assistant_msg.tool_calls:
+                fn_name = tool_call.function.name
+                try:
+                    fn_args = json.loads(tool_call.function.arguments or "{}")
+                except (json.JSONDecodeError, TypeError) as e:
+                    logger.warning("Invalid JSON arguments for tool '%s': %s", fn_name, e)
+                    fn_args = {}
 
-                elif fn_name == "lookup_appointment":
-                    email = _validate_email(fn_args.get("email", ""))
-                    if not email:
-                        tool_output = json.dumps({
-                            "status": "error",
-                            "message": "Please provide a valid email address.",
-                        })
-                    else:
-                        appointments = lookup_appointments_by_email(email)
-                        _append_unique(metadata["workspace_tools_used"], "Google Sheets (Lookup)")
-                        _append_unique(metadata["tools_used"], "lookup_appointment")
-                        metadata["execution_status"]["Sheets (Lookup)"] = "Success"
-                        tool_output = json.dumps({
-                            "status": "success",
-                            "count": len(appointments),
-                            "appointments": appointments,
-                        })
+                logger.info("Tool call: %s | args=%s", fn_name, fn_args)
 
-                elif fn_name == "prepare_booking_confirmation":
-                    cleaned, validation_error = _validate_booking_details(fn_args)
-                    if validation_error:
-                        logger.warning("Booking staging validation failed: %s", validation_error)
-                        tool_output = json.dumps({"status": "error", "message": validation_error})
-                    else:
-                        _append_unique(metadata["tools_used"], "prepare_booking_confirmation")
-                        metadata["execution_status"]["Booking Confirmation"] = "Awaiting User Confirmation"
-                        logger.info(
-                            "Staged pending booking for %s on %s at %s",
-                            cleaned["customer_name"],
-                            cleaned["date_str"],
-                            cleaned["time_str"],
+                try:
+                    if fn_name == "search_clinic_knowledge_base":
+                        rag_result = search_clinic_knowledge_base(fn_args.get("query", ""))
+                        retrieval_mode = rag_result.get("retrieval_mode", "hybrid")
+                        tool_label = (
+                            "Hybrid RAG (ChromaDB + BM25)"
+                            if retrieval_mode == "hybrid"
+                            else "ChromaDB RAG"
                         )
-                        return {
-                            "reply": (
-                                "I have prepared your appointment details. Please review the confirmation card below "
-                                "and click **Confirm Booking** to finalize your appointment, or **Cancel / Edit** to make changes."
-                            ),
-                            "pending_action": cleaned,
-                            "pending_booking": cleaned,
-                            "metadata": metadata,
+                        metadata["rag_used"] = True
+                        metadata["retrieval_mode"] = retrieval_mode
+                        _append_unique(metadata["tools_used"], tool_label)
+                        for chunk in rag_result.get("chunks", []):
+                            _append_unique(metadata["retrieved_chunks"], chunk)
+                        existing_texts = {
+                            item.get("text")
+                            for item in metadata["retrieval_results"]
+                            if isinstance(item, dict)
                         }
+                        for item in rag_result.get("results", []):
+                            item_text = item.get("text")
+                            if item_text not in existing_texts:
+                                metadata["retrieval_results"].append(item)
+                                existing_texts.add(item_text)
+                        metadata["execution_status"][tool_label] = rag_result.get("status", "Failed")
+                        tool_output = rag_result.get("text", "")
 
-                elif fn_name == "prepare_cancellation":
-                    cleaned, validation_error = _validate_cancellation_details(fn_args)
-                    if validation_error:
-                        logger.warning("Cancellation staging validation failed: %s", validation_error)
-                        tool_output = json.dumps({"status": "error", "message": validation_error})
-                    else:
-                        resolved, resolve_error = _resolve_appointment_from_sheets(
-                            cleaned["email"],
-                            cleaned["date_str"],
-                            cleaned["time_str"],
+                    elif fn_name == "get_available_slots":
+                        slot_result = get_available_slots(fn_args.get("date_str", ""))
+                        _append_unique(metadata["workspace_tools_used"], "Google Calendar (Availability)")
+                        _append_unique(metadata["tools_used"], "get_available_slots")
+                        metadata["execution_status"]["Calendar (Availability)"] = (
+                            "Success" if slot_result.get("status") == "success" else "Failed"
                         )
-                        _append_unique(metadata["workspace_tools_used"], "Google Sheets (Lookup)")
-                        if resolve_error:
-                            metadata["execution_status"]["Sheets (Lookup)"] = "Not Found"
-                            logger.warning("Cancellation lookup resolution failed: %s", resolve_error)
-                            tool_output = json.dumps({"status": "error", "message": resolve_error})
+                        tool_output = json.dumps(slot_result)
+
+                    elif fn_name == "lookup_appointment":
+                        email = _validate_email(fn_args.get("email", ""))
+                        if not email:
+                            tool_output = json.dumps({
+                                "status": "error",
+                                "message": "Please provide a valid email address.",
+                            })
                         else:
+                            appointments = lookup_appointments_by_email(email)
+                            _append_unique(metadata["workspace_tools_used"], "Google Sheets (Lookup)")
+                            _append_unique(metadata["tools_used"], "lookup_appointment")
                             metadata["execution_status"]["Sheets (Lookup)"] = "Success"
-                            pending_action = {
-                                "action_type": "cancel",
-                                "customer_name": resolved["customer_name"] or cleaned["customer_name"],
-                                "email": resolved["email"],
-                                "event_id": resolved["event_id"],
-                                "row_index": resolved["row_index"],
-                                "service": resolved["service"] or cleaned["service"],
-                                "date_str": resolved["date"],
-                                "time_str": resolved["time"],
-                            }
-                            _append_unique(metadata["tools_used"], "prepare_cancellation")
-                            metadata["execution_status"]["Cancellation Confirmation"] = "Awaiting User Confirmation"
+                            tool_output = json.dumps({
+                                "status": "success",
+                                "count": len(appointments),
+                                "appointments": appointments,
+                            })
+
+                    elif fn_name == "prepare_booking_confirmation":
+                        cleaned, validation_error = _validate_booking_details(fn_args)
+                        if validation_error:
+                            logger.warning("Booking staging validation failed: %s", validation_error)
+                            tool_output = json.dumps({"status": "error", "message": validation_error})
+                        else:
+                            _append_unique(metadata["tools_used"], "prepare_booking_confirmation")
+                            metadata["execution_status"]["Booking Confirmation"] = "Awaiting User Confirmation"
                             logger.info(
-                                "Staged pending cancellation for %s (event_id=%s, row=%d)",
-                                pending_action["email"],
-                                pending_action["event_id"],
-                                pending_action["row_index"],
+                                "Staged pending booking for %s on %s at %s",
+                                cleaned["customer_name"],
+                                cleaned["date_str"],
+                                cleaned["time_str"],
                             )
                             return {
                                 "reply": (
-                                    "I have prepared the cancellation request below. Please review the details and click "
-                                    "**Confirm Cancellation** to proceed, or **Cancel / Abort** to keep your appointment."
+                                    "I have prepared your appointment details. Please review the confirmation card below "
+                                    "and click **Confirm Booking** to finalize your appointment, or **Cancel / Edit** to make changes."
                                 ),
-                                "pending_action": pending_action,
-                                "pending_booking": None,
+                                "pending_action": cleaned,
+                                "pending_booking": cleaned,
                                 "metadata": metadata,
                             }
 
-                elif fn_name == "prepare_reschedule":
-                    cleaned, validation_error = _validate_reschedule_details(fn_args)
-                    if validation_error:
-                        logger.warning("Reschedule staging validation failed: %s", validation_error)
-                        tool_output = json.dumps({"status": "error", "message": validation_error})
-                    else:
-                        resolved, resolve_error = _resolve_appointment_from_sheets(
-                            cleaned["email"],
-                            cleaned["old_date"],
-                            cleaned["old_time"],
-                        )
-                        _append_unique(metadata["workspace_tools_used"], "Google Sheets (Lookup)")
-                        if resolve_error:
-                            metadata["execution_status"]["Sheets (Lookup)"] = "Not Found"
-                            logger.warning("Reschedule lookup resolution failed: %s", resolve_error)
-                            tool_output = json.dumps({"status": "error", "message": resolve_error})
+                    elif fn_name == "prepare_cancellation":
+                        cleaned, validation_error = _validate_cancellation_details(fn_args)
+                        if validation_error:
+                            logger.warning("Cancellation staging validation failed: %s", validation_error)
+                            tool_output = json.dumps({"status": "error", "message": validation_error})
                         else:
-                            metadata["execution_status"]["Sheets (Lookup)"] = "Success"
-                            slot_check = get_available_slots(cleaned["new_date"])
-                            _append_unique(metadata["workspace_tools_used"], "Google Calendar (Availability)")
-                            _append_unique(metadata["tools_used"], "prepare_reschedule")
-                            if slot_check.get("status") != "success":
-                                metadata["execution_status"]["Calendar (Availability)"] = "Failed"
-                                tool_output = json.dumps({
-                                    "status": "error",
-                                    "message": slot_check.get(
-                                        "message",
-                                        "Unable to verify availability for the requested slot right now.",
-                                    ),
-                                })
-                            elif cleaned["new_time"] not in slot_check.get("slots", []):
-                                metadata["execution_status"]["Calendar (Availability)"] = "Slot Unavailable"
-                                tool_output = json.dumps({
-                                    "status": "error",
-                                    "message": (
-                                        f"The {cleaned['new_time']} slot on {cleaned['new_date']} is not available."
-                                    ),
-                                    "available_slots": slot_check.get("slots", []),
-                                })
+                            resolved, resolve_error = _resolve_appointment_from_sheets(
+                                cleaned["email"],
+                                cleaned["date_str"],
+                                cleaned["time_str"],
+                            )
+                            _append_unique(metadata["workspace_tools_used"], "Google Sheets (Lookup)")
+                            if resolve_error:
+                                metadata["execution_status"]["Sheets (Lookup)"] = "Not Found"
+                                logger.warning("Cancellation lookup resolution failed: %s", resolve_error)
+                                tool_output = json.dumps({"status": "error", "message": resolve_error})
                             else:
+                                metadata["execution_status"]["Sheets (Lookup)"] = "Success"
                                 pending_action = {
-                                    "action_type": "reschedule",
+                                    "action_type": "cancel",
                                     "customer_name": resolved["customer_name"] or cleaned["customer_name"],
                                     "email": resolved["email"],
                                     "event_id": resolved["event_id"],
                                     "row_index": resolved["row_index"],
                                     "service": resolved["service"] or cleaned["service"],
-                                    "old_date": resolved["date"],
-                                    "old_time": resolved["time"],
-                                    "new_date": cleaned["new_date"],
-                                    "new_time": cleaned["new_time"],
+                                    "date_str": resolved["date"],
+                                    "time_str": resolved["time"],
                                 }
-                                metadata["execution_status"]["Calendar (Availability)"] = "Success"
-                                metadata["execution_status"]["Reschedule Confirmation"] = "Awaiting User Confirmation"
+                                _append_unique(metadata["tools_used"], "prepare_cancellation")
+                                metadata["execution_status"]["Cancellation Confirmation"] = "Awaiting User Confirmation"
                                 logger.info(
-                                    "Staged pending reschedule for %s (event_id=%s, row=%d -> %s %s)",
+                                    "Staged pending cancellation for %s (event_id=%s, row=%d)",
                                     pending_action["email"],
                                     pending_action["event_id"],
                                     pending_action["row_index"],
-                                    pending_action["new_date"],
-                                    pending_action["new_time"],
                                 )
                                 return {
                                     "reply": (
-                                        "The requested new slot is available! Please review the reschedule confirmation card below "
-                                        "and click **Confirm Reschedule** to update your appointment, or **Cancel / Abort** to keep your current slot."
+                                        "I have prepared the cancellation request below. Please review the details and click "
+                                        "**Confirm Cancellation** to proceed, or **Cancel / Abort** to keep your appointment."
                                     ),
                                     "pending_action": pending_action,
                                     "pending_booking": None,
                                     "metadata": metadata,
                                 }
-                else:
-                    logger.warning("LLM requested unknown tool: %s", fn_name)
-                    tool_output = json.dumps({"error": f"Unknown tool: {fn_name}"})
-            except Exception as e:
-                logger.error("Unexpected error running tool '%s': %s", fn_name, e, exc_info=True)
-                tool_output = json.dumps({"error": "The requested tool encountered an unexpected error."})
 
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "name": fn_name,
-                "content": str(tool_output),
-            })
+                    elif fn_name == "prepare_reschedule":
+                        cleaned, validation_error = _validate_reschedule_details(fn_args)
+                        if validation_error:
+                            logger.warning("Reschedule staging validation failed: %s", validation_error)
+                            tool_output = json.dumps({"status": "error", "message": validation_error})
+                        else:
+                            resolved, resolve_error = _resolve_appointment_from_sheets(
+                                cleaned["email"],
+                                cleaned["old_date"],
+                                cleaned["old_time"],
+                            )
+                            _append_unique(metadata["workspace_tools_used"], "Google Sheets (Lookup)")
+                            if resolve_error:
+                                metadata["execution_status"]["Sheets (Lookup)"] = "Not Found"
+                                logger.warning("Reschedule lookup resolution failed: %s", resolve_error)
+                                tool_output = json.dumps({"status": "error", "message": resolve_error})
+                            else:
+                                metadata["execution_status"]["Sheets (Lookup)"] = "Success"
+                                slot_check = get_available_slots(cleaned["new_date"])
+                                _append_unique(metadata["workspace_tools_used"], "Google Calendar (Availability)")
+                                _append_unique(metadata["tools_used"], "prepare_reschedule")
+                                if slot_check.get("status") != "success":
+                                    metadata["execution_status"]["Calendar (Availability)"] = "Failed"
+                                    tool_output = json.dumps({
+                                        "status": "error",
+                                        "message": slot_check.get(
+                                            "message",
+                                            "Unable to verify availability for the requested slot right now.",
+                                        ),
+                                    })
+                                elif cleaned["new_time"] not in slot_check.get("slots", []):
+                                    metadata["execution_status"]["Calendar (Availability)"] = "Slot Unavailable"
+                                    tool_output = json.dumps({
+                                        "status": "error",
+                                        "message": (
+                                            f"The {cleaned['new_time']} slot on {cleaned['new_date']} is not available."
+                                        ),
+                                        "available_slots": slot_check.get("slots", []),
+                                    })
+                                else:
+                                    pending_action = {
+                                        "action_type": "reschedule",
+                                        "customer_name": resolved["customer_name"] or cleaned["customer_name"],
+                                        "email": resolved["email"],
+                                        "event_id": resolved["event_id"],
+                                        "row_index": resolved["row_index"],
+                                        "service": resolved["service"] or cleaned["service"],
+                                        "old_date": resolved["date"],
+                                        "old_time": resolved["time"],
+                                        "new_date": cleaned["new_date"],
+                                        "new_time": cleaned["new_time"],
+                                    }
+                                    metadata["execution_status"]["Calendar (Availability)"] = "Success"
+                                    metadata["execution_status"]["Reschedule Confirmation"] = "Awaiting User Confirmation"
+                                    logger.info(
+                                        "Staged pending reschedule for %s (event_id=%s, row=%d -> %s %s)",
+                                        pending_action["email"],
+                                        pending_action["event_id"],
+                                        pending_action["row_index"],
+                                        pending_action["new_date"],
+                                        pending_action["new_time"],
+                                    )
+                                    return {
+                                        "reply": (
+                                            "The requested new slot is available! Please review the reschedule confirmation card below "
+                                            "and click **Confirm Reschedule** to update your appointment, or **Cancel / Abort** to keep your current slot."
+                                        ),
+                                        "pending_action": pending_action,
+                                        "pending_booking": None,
+                                        "metadata": metadata,
+                                    }
+                    else:
+                        logger.warning("LLM requested unknown tool: %s", fn_name)
+                        tool_output = json.dumps({"error": f"Unknown tool: {fn_name}"})
+                except Exception as e:
+                    logger.error("Unexpected error running tool '%s': %s", fn_name, e, exc_info=True)
+                    tool_output = json.dumps({"error": "The requested tool encountered an unexpected error."})
 
-    return {
-        "reply": "I completed the checks, please let me know how you'd like to proceed!",
-        "pending_action": None,
-        "pending_booking": None,
-        "metadata": metadata,
-    }
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "name": fn_name,
+                    "content": str(tool_output),
+                })
+
+        return {
+            "reply": "I completed the checks, please let me know how you'd like to proceed!",
+            "pending_action": None,
+            "pending_booking": None,
+            "metadata": metadata,
+        }
+    finally:
+        elapsed_ms = int(round((time.perf_counter() - start_time) * 1000))
+        logger.info("Response generated in %d ms (provider=%s)", elapsed_ms, active_provider)
 
 
 def execute_confirmed_booking(booking_details: dict) -> dict:

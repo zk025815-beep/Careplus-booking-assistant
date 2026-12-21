@@ -1,5 +1,6 @@
 import logging
 import re
+import threading
 import chromadb
 from chromadb.utils import embedding_functions
 from rank_bm25 import BM25Plus
@@ -11,17 +12,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Persistent local ChromaDB storage inside ./chroma_db
-chroma_client = chromadb.PersistentClient(path="./chroma_db")
-embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-    model_name="all-MiniLM-L6-v2"
-)
-
-collection = chroma_client.get_or_create_collection(
-    name="clinic_knowledge_base",
-    embedding_function=embedding_fn,
-)
-
 CLINIC_DOCS = [
     "Clinic Name & Location: CarePlus Medical & Dental Clinic, located at Main Boulevard, Gulgasht Colony, Multan. Contact phone: +92-300-1234567.",
     "Operating Hours & Timings: We are open Monday to Saturday from 9:00 AM to 5:00 PM PKT (Asia/Karachi). All appointments are 1-hour slots starting on the hour (09:00, 10:00, 11:00, 12:00, 13:00, 14:00, 15:00, 16:00). We are closed on Sundays.",
@@ -31,12 +21,8 @@ CLINIC_DOCS = [
     "FAQ - Preparation & Arrival: Please arrive 10 minutes prior to your scheduled slot and bring any previous medical reports or prescriptions.",
 ]
 
-# Populate only if collection is empty
-if collection.count() == 0:
-    collection.add(
-        documents=CLINIC_DOCS,
-        ids=[f"doc_{i}" for i in range(len(CLINIC_DOCS))],
-    )
+_rag_lock = threading.Lock()
+_rag_resources: dict | None = None
 
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did",
@@ -67,13 +53,13 @@ def _tokenize(text: str) -> list[str]:
     return filtered if filtered else stemmed
 
 
-def _load_corpus_and_build_bm25() -> tuple[list[str], list[str], dict[str, str], BM25Plus | None]:
+def _load_corpus_and_build_bm25(target_collection) -> tuple[list[str], list[str], dict[str, str], BM25Plus | None]:
     """Loads corpus from ChromaDB (with CLINIC_DOCS fallback) and builds an in-memory BM25Plus index."""
     doc_ids: list[str] = []
     documents: list[str] = []
 
     try:
-        stored = collection.get(include=["documents"])
+        stored = target_collection.get(include=["documents"])
         stored_ids = stored.get("ids") or []
         stored_docs = stored.get("documents") or []
         for doc_id, doc_text in zip(stored_ids, stored_docs):
@@ -101,7 +87,57 @@ def _load_corpus_and_build_bm25() -> tuple[list[str], list[str], dict[str, str],
     return doc_ids, documents, doc_by_id, index
 
 
-DOC_IDS, DOCUMENTS, DOC_BY_ID, bm25_index = _load_corpus_and_build_bm25()
+def get_rag_resources() -> dict:
+    """Thread-safe singleton loader for ChromaDB, SentenceTransformer embeddings, and BM25 index."""
+    global _rag_resources
+    if _rag_resources is None:
+        with _rag_lock:
+            if _rag_resources is None:
+                client = chromadb.PersistentClient(path="./chroma_db")
+                emb_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
+                    model_name="all-MiniLM-L6-v2"
+                )
+                col = client.get_or_create_collection(
+                    name="clinic_knowledge_base",
+                    embedding_function=emb_fn,
+                )
+                if col.count() == 0:
+                    col.add(
+                        documents=CLINIC_DOCS,
+                        ids=[f"doc_{i}" for i in range(len(CLINIC_DOCS))],
+                    )
+
+                doc_ids, documents, doc_by_id, bm25 = _load_corpus_and_build_bm25(col)
+                _rag_resources = {
+                    "chroma_client": client,
+                    "embedding_fn": emb_fn,
+                    "collection": col,
+                    "doc_ids": doc_ids,
+                    "documents": documents,
+                    "doc_by_id": doc_by_id,
+                    "bm25_index": bm25,
+                }
+                # Lightweight one-time warmup so the first user query avoids cold model overhead.
+                try:
+                    emb_fn(["clinic"])
+                except Exception as exc:
+                    logger.warning("Embedding warmup skipped: %s", exc)
+                logger.info(
+                    "RAG singleton resources initialized (docs=%d, bm25_ready=%s)",
+                    len(documents),
+                    bm25 is not None,
+                )
+    return _rag_resources
+
+
+_resources = get_rag_resources()
+chroma_client = _resources["chroma_client"]
+embedding_fn = _resources["embedding_fn"]
+collection = _resources["collection"]
+DOC_IDS = _resources["doc_ids"]
+DOCUMENTS = _resources["documents"]
+DOC_BY_ID = _resources["doc_by_id"]
+bm25_index = _resources["bm25_index"]
 
 
 def _vector_search(query: str, top_k: int) -> list[dict]:

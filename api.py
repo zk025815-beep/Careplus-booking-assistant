@@ -8,7 +8,13 @@ from fastapi.responses import JSONResponse
 
 import google_services
 from agent import chat_with_assistant
-from config import OPENROUTER_API_KEY, OPENROUTER_MODEL, TOKEN_FILE
+from config import (
+    GROQ_API_KEY,
+    GROQ_MODEL,
+    OPENROUTER_API_KEY,
+    OPENROUTER_MODEL,
+    TOKEN_FILE,
+)
 from google_services import (
     book_appointment_pipeline,
     cancel_appointment_pipeline,
@@ -82,9 +88,13 @@ def health_check() -> HealthResponse:
         }
 
     # 2. LLM configuration check
+    llm_configured = bool(GROQ_API_KEY or OPENROUTER_API_KEY)
+    primary_provider = "groq" if GROQ_API_KEY else ("openrouter" if OPENROUTER_API_KEY else "none")
     components["llm"] = {
-        "status": "configured" if bool(OPENROUTER_API_KEY) else "missing_api_key",
-        "model": OPENROUTER_MODEL,
+        "status": "configured" if llm_configured else "missing_api_key",
+        "provider": primary_provider,
+        "model": GROQ_MODEL if GROQ_API_KEY else OPENROUTER_MODEL,
+        "fallback_configured": bool(GROQ_API_KEY and OPENROUTER_API_KEY),
     }
 
     # 3. Google services check (non-blocking: inspect state and token presence only)
