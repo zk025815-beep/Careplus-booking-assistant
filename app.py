@@ -48,7 +48,10 @@ html, body, .stApp {
     margin-bottom: 1.5rem;
     border-bottom: 1px solid #1E293B;
 }
-
+/* Add inside your existing <style> block in app.py */
+.stDeployButton, #MainMenu {
+    visibility: hidden;
+}
 .hero-badge {
     display: inline-block;
     background: rgba(56, 189, 248, 0.1);
